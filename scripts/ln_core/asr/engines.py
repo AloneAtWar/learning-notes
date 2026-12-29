@@ -58,6 +58,12 @@ def is_pid_alive(pid: int) -> bool:
 
 def gpu_lock_path() -> Path:
     """Canonical cross-process GPU transcription lock file path."""
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            win_temp = Path(local_app_data) / "Temp"
+            if win_temp.exists() and win_temp.is_dir() and os.access(win_temp, os.W_OK):
+                return win_temp / "whisper-gpu.lock"
     return Path(tempfile.gettempdir()) / "whisper-gpu.lock"
 
 
@@ -91,10 +97,10 @@ def acquire_gpu_lock(lock_path: Path | None = None) -> Iterator[Path]:
 
 
 def _find_nvidia_lib_dirs() -> dict[str, Path]:
-    """Discover pip-installed NVIDIA cuBLAS / cuDNN binary directories (no PyTorch needed)."""
+    """Discover pip-installed NVIDIA CUDA runtime binary directories (no PyTorch needed)."""
     found: dict[str, Path] = {}
     subdir = "bin" if os.name == "nt" else "lib"
-    for pkg in ("cublas", "cudnn"):
+    for pkg in ("cublas", "cudnn", "cuda_nvrtc", "cuda_runtime"):
         try:
             spec = importlib.util.find_spec(f"nvidia.{pkg}")
         except (ModuleNotFoundError, ValueError):

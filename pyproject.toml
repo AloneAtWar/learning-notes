@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "learning-notes"
 version = "1.0.0"
-description = "Layered Agent Skill & CLI pipeline for turning videos, audio, subtitles, transcripts, or web pages into verified Markdown learning notes."
+description = "Agent Skill & layered CLI pipeline for turning videos, audio, subtitles, transcripts, or web pages into verified Markdown learning notes with batched CUDA ASR and Obsidian/Notion publishing."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
