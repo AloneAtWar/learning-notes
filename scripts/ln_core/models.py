@@ -67,7 +67,7 @@ class TranscriptSegment:
 class TranscriptDoc:
     language: str  # e.g. zh, en, mixed, unknown
     origin: str  # human_sub | ai_sub | asr | raw_text | web
-    provider: str  # e.g. bilibili-opencli, sidecar-srt, whisper-gpu
+    provider: str  # e.g. bilibili-opencli, sidecar-srt, funasr:paraformer-zh
     segments: list[TranscriptSegment] = field(default_factory=list)
     needs_asr_review: bool = False
     track_meta: dict[str, Any] = field(default_factory=dict)

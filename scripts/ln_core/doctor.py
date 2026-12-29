@@ -7,74 +7,20 @@ discovery, GPU/lock state, or sink readiness.
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import platform
 import shutil
-import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
-from .asr import ASR_REGISTRY
-from .asr.engines import CloudASREngine, WhisperGpuEngine, is_pid_alive, probe_faster_whisper_cuda
-from .config import AppConfig, SKILL_ROOT, USER_CONFIG_DIR, expand_path
+from .asr import probe_asr_kit
+from .config import AppConfig, expand_path
 from .content import PromptComposer, glossary_short_name
 from .shell import is_wsl, run_cmd
 from .sinks import SINK_REGISTRY
 from .sources import SOURCE_REGISTRY
 from .sources.baidu_netdisk import BaiduNetdiskAdapter, BaiduNetdiskError
 from .subtitles import SUBTITLE_REGISTRY
-
-
-def _is_pid_alive(pid: int) -> bool:
-    """Cross-platform check whether a process with ``pid`` is still running."""
-    return is_pid_alive(pid)
-
-
-def probe_whisper_lock() -> dict[str, Any]:
-    """Inspect `whisper-gpu.lock` across both process TEMP and Windows persistent Temp."""
-    candidates: list[Path] = []
-    seen: set[str] = set()
-
-    def _add(p: Path) -> None:
-        key = str(p.resolve()).lower() if os.name == "nt" else str(p.resolve())
-        if key not in seen:
-            seen.add(key)
-            candidates.append(p)
-
-    _add(Path(tempfile.gettempdir()) / "whisper-gpu.lock")
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            _add(Path(local_app_data) / "Temp" / "whisper-gpu.lock")
-
-    active_locks: list[dict[str, Any]] = []
-    stale_locks: list[dict[str, Any]] = []
-    for lock_path in candidates:
-        if not lock_path.exists():
-            continue
-        pid: int | None = None
-        alive = False
-        try:
-            raw_pid = lock_path.read_text(encoding="utf-8", errors="replace").strip()
-            pid = int(raw_pid)
-            alive = _is_pid_alive(pid)
-        except (OSError, ValueError):
-            pid = None
-            alive = False
-        entry = {"path": str(lock_path), "pid": pid, "alive": alive}
-        if alive:
-            active_locks.append(entry)
-        else:
-            stale_locks.append(entry)
-
-    return {
-        "locked": bool(active_locks),
-        "active_locks": active_locks,
-        "stale_locks": stale_locks,
-        "checked_paths": [str(p) for p in candidates],
-    }
 
 
 def probe_gpu() -> dict[str, Any]:
@@ -303,104 +249,28 @@ def _probe_subtitle_providers(
     return results
 
 
-def _probe_asr_engines(
-    config: AppConfig,
-    *,
-    gpu_info: dict[str, Any],
-    lock_info: dict[str, Any],
-) -> list[dict[str, Any]]:
-    default_model = str(config.get("asr", "model", default="large-v3-turbo-ct2"))
-    results: list[dict[str, Any]] = []
-    for name in ASR_REGISTRY.names():
-        engine = ASR_REGISTRY.create(name, config)
-        if isinstance(engine, WhisperGpuEngine):
-            exe = engine._find_exe()
-            avail = exe is not None
-            issues: list[str] = []
-            if not avail:
-                issues.append("whisper-gpu executable not found in PATH")
-            if lock_info.get("locked"):
-                pids = [str(item.get("pid")) for item in lock_info.get("active_locks", [])]
-                issues.append(f"whisper-gpu GPU lock currently held by active PID(s): {', '.join(pids)}")
-            elif lock_info.get("stale_locks"):
-                issues.append("stale whisper-gpu.lock detected (process exited; will be cleaned automatically on next run)")
-            results.append(
-                {
-                    "name": name,
-                    "available": avail,
-                    "resolved_path": exe,
-                    "auth_source": None,
-                    "gpu_available": bool(gpu_info.get("available")),
-                    "locked": bool(lock_info.get("locked")),
-                    "details": {
-                        "default_model": default_model,
-                        "resolved_model": engine.resolve_model_id(default_model),
-                        "device": str(config.get("asr", "device", default="auto")),
-                    },
-                    **({"issues": issues} if issues else {}),
-                }
-            )
-        elif name == "faster-whisper":
-            fw_probe = probe_faster_whisper_cuda()
-            fw_issues = list(fw_probe.get("issues") or [])
-            if lock_info.get("locked"):
-                pids = [str(item.get("pid")) for item in lock_info.get("active_locks", [])]
-                fw_issues.append(f"GPU lock currently held by active PID(s): {', '.join(pids)}")
-            elif lock_info.get("stale_locks"):
-                fw_issues.append("stale whisper-gpu.lock detected (process exited; will be cleaned automatically on next run)")
-            results.append(
-                {
-                    "name": name,
-                    "available": bool(fw_probe["installed"]),
-                    "resolved_path": fw_probe["resolved_path"],
-                    "auth_source": None,
-                    "gpu_available": bool(gpu_info.get("available")),
-                    "cuda_ready": bool(fw_probe["cuda_ready"]),
-                    "locked": bool(lock_info.get("locked")),
-                    "details": {
-                        "default_model": default_model,
-                        "resolved_model": engine.resolve_model_id(default_model),
-                        "device": str(config.get("asr", "device", default="auto")),
-                        "batch_size": int(config.get("asr", "batch_size", default=8)),
-                        "ctranslate2_cuda_devices": fw_probe["ctranslate2_cuda_devices"],
-                        "has_cublas": fw_probe["has_cublas"],
-                        "has_cudnn": fw_probe["has_cudnn"],
-                    },
-                    **({"issues": fw_issues} if fw_issues else {}),
-                }
-            )
-        elif name == "openai-whisper":
-            exe = shutil.which("whisper")
-            results.append(
-                {
-                    "name": name,
-                    "available": exe is not None,
-                    "resolved_path": exe,
-                    "auth_source": None,
-                }
-            )
-        elif isinstance(engine, CloudASREngine):
-            cfg = engine._cfg()
-            env_name = str(cfg.get("api_key_env", "OPENAI_API_KEY"))
-            has_key = bool(os.environ.get(env_name))
-            results.append(
-                {
-                    "name": name,
-                    "available": has_key,
-                    "resolved_path": str(cfg.get("base_url", "https://api.openai.com/v1")),
-                    "auth_source": f"env:{env_name}" if has_key else None,
-                    "details": {"api_key_env": env_name, "model": str(cfg.get("model", "whisper-1"))},
-                }
-            )
-        else:
-            results.append(
-                {
-                    "name": name,
-                    "available": engine.is_available(),
-                    "resolved_path": None,
-                    "auth_source": None,
-                }
-            )
+def _asr_engines(kit: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize asr-kit backend records to the shared plugin report format."""
+    if not kit.get("backends"):
+        return [{
+            "name": "asr-kit",
+            "available": kit["available"],
+            "resolved_path": kit.get("resolved_path"),
+            "auth_source": None,
+            "issues": kit.get("issues", []),
+        }]
+
+    results = []
+    for backend in kit["backends"]:
+        env_name = backend.get("api_key_env")
+        results.append({
+            "name": backend.get("backend") or backend.get("name"),
+            "available": bool(backend.get("installed", backend.get("available"))),
+            "resolved_path": backend.get("python_path") or backend.get("resolved_path"),
+            "auth_source": f"env:{env_name}" if env_name and backend.get("api_key_present") else None,
+            "mode": backend.get("mode"),
+            "accelerator": backend.get("accelerator"),
+        })
     return results
 
 
@@ -496,8 +366,15 @@ def run_doctor(config: AppConfig, *, check_network: bool = True) -> dict[str, An
     git_path = shutil.which("git")
     yt_dlp_path = shutil.which("yt-dlp")
     opencli_info = _probe_opencli(config)
-    gpu_info = probe_gpu()
-    lock_info = probe_whisper_lock()
+    kit = probe_asr_kit(config, check_network=check_network)
+    gpu_info = kit.get("hardware", {}).get("nvidia") or probe_gpu()
+    kit_summary = {
+        "available": kit["available"],
+        "resolved_path": kit.get("resolved_path"),
+        "version": kit.get("version"),
+        "installed_models": kit.get("models", {}).get("installed_count"),
+        "fallback_chain": kit.get("routing", {}).get("fallback_chain", []),
+    }
 
     sources = _probe_sources(
         config,
@@ -506,7 +383,6 @@ def run_doctor(config: AppConfig, *, check_network: bool = True) -> dict[str, An
         check_network=check_network,
     )
     subtitle_providers = _probe_subtitle_providers(ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
-    asr_engines = _probe_asr_engines(config, gpu_info=gpu_info, lock_info=lock_info)
     storage_sinks = _probe_storage_sinks(config, git_path=git_path)
 
     # Aggregate top-level actionable issues so Agents can scan readiness in one glance
@@ -514,7 +390,7 @@ def run_doctor(config: AppConfig, *, check_network: bool = True) -> dict[str, An
     for group_name, entries in (
         ("source", sources),
         ("subtitle", subtitle_providers),
-        ("asr", asr_engines),
+        ("asr", [{"name": "asr-kit", "issues": kit.get("issues")}]),
         ("sink", storage_sinks),
     ):
         for entry in entries:
@@ -544,10 +420,12 @@ def run_doctor(config: AppConfig, *, check_network: bool = True) -> dict[str, An
             "yt_dlp": {"available": bool(yt_dlp_path), "resolved_path": yt_dlp_path},
         },
         "gpu": gpu_info,
-        "whisper_lock": lock_info,
+        "gpu_locks": kit.get("gpu_locks", {}),
         "sources": sources,
         "subtitle_providers": subtitle_providers,
-        "asr_engines": asr_engines,
+        "asr_kit": kit_summary,
+        "asr_engines": _asr_engines(kit),
+        "asr_update_available": kit.get("update_available"),
         "storage_sinks": storage_sinks,
         "profiles": composer.list_profiles(),
         "mixins": composer.list_mixins(),

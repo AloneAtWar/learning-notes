@@ -1,4 +1,4 @@
-"""ASR engine registry & fallback chain execution."""
+"""ASR plugins and delegation to asr-kit's backend router."""
 
 from __future__ import annotations
 
@@ -9,19 +9,11 @@ from ..errors import FallbackError, LearningNotesError
 from ..logging_utils import EventLogger
 from ..models import TranscriptDoc
 from ..registry import PluginRegistry
-from .base import ASREngine, DEFAULT_ASR_MODEL, TranscribeOptions
-from .engines import (
-    CloudASREngine,
-    FasterWhisperPythonEngine,
-    StandardWhisperEngine,
-    WhisperGpuEngine,
-)
+from .base import ASREngine, TranscribeOptions
+from .engines import AsrKitEngine, find_asr_kit, probe_asr_kit
 
 ASR_REGISTRY: PluginRegistry[ASREngine] = PluginRegistry("asr_engine")
-ASR_REGISTRY.register("faster-whisper", FasterWhisperPythonEngine, priority=10)
-ASR_REGISTRY.register("whisper-gpu", WhisperGpuEngine, priority=20)
-ASR_REGISTRY.register("openai-whisper", StandardWhisperEngine, priority=30)
-ASR_REGISTRY.register("cloud-asr", CloudASREngine, priority=40)
+ASR_REGISTRY.register("asr-kit", AsrKitEngine, priority=10)
 
 
 def transcribe_with_fallback(
@@ -33,32 +25,31 @@ def transcribe_with_fallback(
     options: TranscribeOptions | None = None,
     logger: EventLogger | None = None,
 ) -> tuple[TranscriptDoc, str, list[dict]]:
-    """Run transcription via explicit engine or configured fallback chain."""
-    opts = options or TranscribeOptions(
-        model=str(config.get("asr", "model", default=DEFAULT_ASR_MODEL)),
-        language=config.get("asr", "language", default="zh"),
-        device=str(config.get("asr", "device", default="auto")),
-        device_index=int(config.get("asr", "device_index", default=0)),
-        compute_type=str(config.get("asr", "compute_type", default="float16")),
-        batch_size=int(config.get("asr", "batch_size", default=8)),
-        beam_size=int(config.get("asr", "beam_size", default=5)),
-        vad_filter=bool(config.get("asr", "vad_filter", default=True)),
-        min_silence_duration_ms=int(config.get("asr", "min_silence_duration_ms", default=500)),
-        progress_file=out_dir / "progress.json",
-    )
-    if engine_name:
-        chain = [engine_name]
-    else:
-        default_eng = config.get("asr", "default_engine")
-        fallback_list = list(
-            config.get("asr", "fallback_chain", default=["faster-whisper", "whisper-gpu", "openai-whisper"])
-        )
-        chain = ([default_eng] if default_eng else []) + [e for e in fallback_list if e != default_eng]
+    """Run a registered plugin chain or delegate a backend selection once."""
+    opts = options or TranscribeOptions.from_config(config, out_dir)
+    selected = engine_name or config.get("asr", "engine") or "auto"
+    # Existing third-party plugins can still configure their own fallback chain.
+    legacy_plugin = config.get("asr", "default_engine")
+    if not engine_name and selected == "auto" and legacy_plugin and legacy_plugin in ASR_REGISTRY:
+        selected = legacy_plugin
+    chain = [selected]
+    if not engine_name and selected in ASR_REGISTRY and selected != AsrKitEngine.name:
+        chain.extend(name for name in config.get("asr", "fallback_chain", default=[]) if name != selected)
 
     attempts: list[dict] = []
     last_error: LearningNotesError | None = None
     for name in chain:
-        engine = ASR_REGISTRY.create(name, config, logger)
+        plugin = name if name in ASR_REGISTRY else AsrKitEngine.name
+        engine = ASR_REGISTRY.create(plugin, config, logger)
+        if isinstance(engine, AsrKitEngine):
+            # The CLI owns backend fallbacks and returns structured retry advice.
+            doc = engine.transcribe(media_path, out_dir, opts, backend_engine=name)
+            used = doc.track_meta["asr_kit_engine"]
+            attempts.extend(doc.track_meta.get("asr_kit_attempts") or [
+                {"engine": used, "status": "ok", "segments": len(doc.segments)}
+            ])
+            return doc, used, attempts
+
         if not engine.is_available():
             attempts.append({"engine": name, "status": "unavailable"})
             continue
@@ -74,16 +65,12 @@ def transcribe_with_fallback(
             if not exc.fallbackable:
                 raise
             if logger:
-                logger.warn("asr", f"Engine '{name}' failed, trying next fallback: {exc}")
+                logger.warn("asr", f"Engine '{name}' failed: {exc}")
 
-    if engine_name:
-        advice = (last_error and last_error.suggested_action) or f"Check {engine_name} with ln_cli.py doctor and retry the selected engine."
-    else:
-        advice = (last_error and last_error.suggested_action) or "Check faster-whisper installation (`pip install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12`) or configure cloud-asr."
     raise FallbackError(
-        f"All ASR engines in chain {chain} failed or were unavailable. Last error: {last_error}",
+        f"All ASR plugins in {chain} failed or were unavailable.",
         code="ALL_ASR_FAILED",
-        suggested_action=advice,
+        suggested_action=(last_error and last_error.suggested_action) or "Check the selected ASR plugin.",
         details={"attempts": attempts},
     )
 
@@ -92,9 +79,8 @@ __all__ = [
     "ASR_REGISTRY",
     "ASREngine",
     "TranscribeOptions",
-    "WhisperGpuEngine",
-    "StandardWhisperEngine",
-    "FasterWhisperPythonEngine",
-    "CloudASREngine",
+    "AsrKitEngine",
+    "find_asr_kit",
+    "probe_asr_kit",
     "transcribe_with_fallback",
 ]

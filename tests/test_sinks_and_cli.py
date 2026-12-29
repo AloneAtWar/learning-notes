@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,7 @@ import ln_cli
 from ln_core.config import load_config
 from ln_core.errors import ConfigOrAuthError
 from ln_core.models import MediaMeta, TranscriptDoc, TranscriptSegment
+from ln_core.shell import CmdResult
 from ln_core.subtitles.parsers import parse_chunk_source_lines
 from ln_core.sinks import (
     LocalMarkdownSink,
@@ -140,6 +141,70 @@ class SinksAndCLITests(unittest.TestCase):
                         self.assertIn(outline, packet["prompt_text"])
                         self.assertNotIn("如何复习", packet["prompt_text"])
                         Path(packet["target_path"]).write_text("测试正文。", encoding="utf-8")
+
+    def test_asr_kit_cli_update_notice_and_coverage_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "ln_core.asr.engines.find_asr_kit", return_value="asr-kit"
+        ), mock.patch("ln_core.asr.engines.run_cmd") as run:
+            ws = Workspace.for_source(Path(td), "local", "interview")
+            ws.save_meta(MediaMeta("interview", "local", "访谈", duration_sec=100))
+            media = ws.root / "media" / "访谈.wav"
+            media.write_bytes(b"0")
+            path = Path(td) / "out.json"
+            update = {"current": "0.1.0", "latest": "0.2.0", "upgrade_cmd": "asr-kit update --yes"}
+            response = {
+                "ok": True, "command": "transcribe", "warnings": ["Check the recording."],
+                "update_available": update,
+                "data": {
+                    "engine": "funasr", "model": "paraformer-zh", "outputs": {"json": str(path)},
+                    "runtime_meta": {"actual_device": "cpu", "batch_size": 1, "fallback_reason": "CPU fallback"},
+                },
+            }
+            run.return_value = CmdResult(0, json.dumps(response), "", [])
+            segment = {"id": 1, "start_sec": 0, "end_sec": 94, "text": "这是一段足够长的测试访谈。" * 8,
+                       "speaker": "嘉宾"}
+            transcript = {"schema_version": "1.0", "language": "zh", "segments": [segment]}
+            path.write_text(json.dumps(transcript), encoding="utf-8")
+            result = self._cli("transcribe", ws.root, "--engine", "funasr", "--model", "paraformer-zh",
+                               "--lang", "zh", "--device", "cpu", "--batch-size", "auto")
+            self.assertEqual(run.call_count, 1)
+            argv = run.call_args.args[0]
+            for flag, value in (("--engine", "funasr"), ("--model", "paraformer-zh"),
+                                ("--lang", "zh"), ("--device", "cpu"), ("--batch-size", "auto")):
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            data = result["data"]
+            self.assertEqual(data["asr_update_available"], update)
+            self.assertEqual(data["engine"], "funasr")
+            self.assertEqual(data["model"], "paraformer-zh")
+            self.assertEqual(data["language_gate"]["verdict"], "pass")
+            self.assertEqual(data["language_gate"]["coverage_ratio"], 0.94)
+            self.assertIn("Check the recording.", result["warnings"])
+            self.assertIn("CPU fallback", result["warnings"])
+            self.assertTrue(any("0.2.0" in w and "asr-kit update --yes" in w for w in result["warnings"]))
+            self.assertIn("prepare", result["next_action"])
+            self.assertEqual(ws.load_transcript().segments[0].speaker, "嘉宾")
+
+            original = ws.transcript_path.read_bytes()
+            segment["end_sec"] = 30
+            path.write_text(json.dumps(transcript), encoding="utf-8")
+            failed = self._cli("transcribe", ws.root, "--lang", "zh", "--batch-size", 2, expected=2)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index("--batch-size") + 1], "2")
+            self.assertEqual(failed["error"]["code"], "ASR_TRANSCRIPT_REVIEW")
+            self.assertEqual(failed["data"]["asr_update_available"], update)
+            self.assertIn("asr-kit update --yes", failed["warnings"][-1])
+            details = failed["error"]["details"]
+            self.assertEqual(details["language_gate"]["coverage_ratio"], 0.3)
+            self.assertEqual(details["asr_update_available"], update)
+            self.assertEqual(Path(details["candidate"]).name, "transcript.review.json")
+            self.assertTrue(Path(details["candidate"]).is_file())
+            self.assertEqual(ws.transcript_path.read_bytes(), original)
+
+    def test_asr_invalid_batch_size(self) -> None:
+        for value in ("0", "-1", "1.5", "abc"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                ln_cli.build_parser().parse_args(["transcribe", "ws", "--batch-size", value])
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_asr_mismatch_does_not_replace_previous_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as td:

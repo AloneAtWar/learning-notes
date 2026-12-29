@@ -2,7 +2,7 @@
 
 Handles every real-world format quirk:
 - opencli bilibili JSON where from/to are strings like "0.08s"
-- whisper-gpu SRT mixing MM:SS.mm (<1h) and HH:MM:SS.mm (>=1h) in one file
+- SRT mixing MM:SS.mm (<1h) and HH:MM:SS.mm (>=1h) in one file
 - standard SRT (HH:MM:SS,mmm) and WebVTT (HH:MM:SS.mmm)
 - opencli plain output ("0 00:00:01,000 --> 00:00:03,500 text")
 - chunked transcripts: "[id start–end] text" AND single-timestamp "[MM:SS] text"
@@ -110,7 +110,7 @@ def parse_srt_or_vtt(
     provider: str = "srt-parser",
     needs_asr_review: bool = False,
 ) -> TranscriptDoc:
-    """Parse standard SRT, WebVTT, or whisper-gpu mixed MM:SS.mm / HH:MM:SS.mm SRT."""
+    """Parse standard SRT, WebVTT, or mixed MM:SS.mm / HH:MM:SS.mm SRT."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     segments: list[TranscriptSegment] = []
     idx = 0

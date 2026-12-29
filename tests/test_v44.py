@@ -338,9 +338,16 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual("ASR_REQUIRED", self.cli(command, self.w, code=2)["error"]["code"])
         media = self.w / "media/test.wav"
         media.touch()
-        with patch("ln_core.asr.engines.WhisperGpuEngine._find_exe", return_value="mock"), \
-             patch("ln_core.asr.engines.run_cmd", return_value=SimpleNamespace(returncode=1, stdout="", stderr="OOM")):
-            result = self.cli("transcribe", self.w, "--media", media, "--engine", "whisper-gpu", code=2)
+        advice = "Try --device cpu."
+        failure = {
+            "ok": False, "command": "transcribe",
+            "error": {"code": "ALL_ASR_FAILED", "message": "OOM", "fallbackable": True,
+                      "suggested_action": advice, "details": {"attempts": [{"suggested_action": advice}]}},
+        }
+        with patch("ln_core.asr.engines.find_asr_kit", return_value="mock"), \
+             patch("ln_core.asr.engines.run_cmd", return_value=SimpleNamespace(
+                 returncode=2, stdout=json.dumps(failure), stderr="")):
+            result = self.cli("transcribe", self.w, "--media", media, "--engine", "faster-whisper", code=2)
         err = result["error"]
         self.assertEqual("ALL_ASR_FAILED", err["code"])
         self.assertIn("--device cpu", err["suggested_action"])

@@ -98,9 +98,11 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     mapping: list[tuple[str, tuple[str, ...]]] = [
         ("LN_WORKSPACE_ROOT", ("workspace", "root")),
         ("LN_DEFAULT_PROFILE", ("content", "default_profile")),
-        ("LN_ASR_ENGINE", ("asr", "default_engine")),
+        ("LN_ASR_ENGINE", ("asr", "engine")),
         ("LN_ASR_MODEL", ("asr", "model")),
+        ("LN_ASR_DEVICE", ("asr", "device")),
         ("LN_ASR_LANGUAGE", ("asr", "language")),
+        ("LN_ASR_EXECUTABLE", ("asr", "executable")),
         ("LN_SINK_TYPE", ("storage", "default_sink")),
         ("LN_OBSIDIAN_VAULT", ("storage", "obsidian", "vault_path")),
         ("LN_OBSIDIAN_NOTES_DIR", ("storage", "obsidian", "notes_subdir")),
@@ -120,6 +122,15 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
         for key in path_keys[:-1]:
             cursor = cursor.setdefault(key, {})
         cursor[path_keys[-1]] = val
+    no_check = os.environ.get("LN_ASR_NO_UPDATE_CHECK", "").strip().lower()
+    if no_check:
+        if no_check not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            raise ConfigOrAuthError(
+                "Invalid LN_ASR_NO_UPDATE_CHECK value.",
+                code="INVALID_CONFIG_FORMAT",
+                suggested_action="Set LN_ASR_NO_UPDATE_CHECK to true or false.",
+            )
+        out.setdefault("asr", {})["no_update_check"] = no_check in {"1", "true", "yes", "on"}
     return out
 
 

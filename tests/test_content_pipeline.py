@@ -41,7 +41,7 @@ class ContentPipelineTests(unittest.TestCase):
             TranscriptDoc(
                 language="zh",
                 origin="asr",
-                provider="whisper-gpu",
+                provider="funasr:paraformer-zh",
                 needs_asr_review=True,
                 segments=[
                     TranscriptSegment(id=1, start_sec=0.0, end_sec=5.0, text="微服雾这个概念其实非常有层次感。"),
@@ -239,7 +239,7 @@ class ContentPipelineTests(unittest.TestCase):
                 )
                 for i in range(1, 13)
             ]
-            ws.save_transcript(TranscriptDoc(language="zh", origin="asr", provider="whisper-gpu", segments=segs))
+            ws.save_transcript(TranscriptDoc(language="zh", origin="asr", provider="funasr:paraformer-zh", segments=segs))
             cfg = load_config(cli_overrides={"content": {"chunk_max_chars": 260}})
 
             builder = PromptPacketBuilder(cfg, ws, profile_name="full-polish")
@@ -496,7 +496,7 @@ class ContentPipelineTests(unittest.TestCase):
                 )
                 for i in range(1, 151)
             ]
-            doc_9min = TranscriptDoc(language="zh", origin="asr", provider="whisper-gpu", segments=short_segs)
+            doc_9min = TranscriptDoc(language="zh", origin="asr", provider="funasr:paraformer-zh", segments=short_segs)
             metas_9min = chunk_transcript(doc_9min, out_dir, max_chars=3200)
             self.assertEqual(len(metas_9min), 1)
             self.assertEqual(metas_9min[0].text_char_count, 2250)
@@ -509,7 +509,7 @@ class ContentPipelineTests(unittest.TestCase):
                 TranscriptSegment(id=33, start_sec=33.0, end_sec=34.0, text="乙" * 29),
                 TranscriptSegment(id=34, start_sec=34.0, end_sec=35.0, text="丙" * 29),  # 58 chars tail
             ]
-            doc_tail = TranscriptDoc(language="zh", origin="asr", provider="whisper-gpu", segments=segs_tail)
+            doc_tail = TranscriptDoc(language="zh", origin="asr", provider="funasr:paraformer-zh", segments=segs_tail)
             metas_merged = chunk_transcript(
                 doc_tail,
                 out_dir,
@@ -530,7 +530,7 @@ class ContentPipelineTests(unittest.TestCase):
             segs_big_tail = segs_tail[:-2] + [
                 TranscriptSegment(id=33, start_sec=33.0, end_sec=36.0, text="丁" * 350)
             ]
-            doc_big_tail = TranscriptDoc(language="zh", origin="asr", provider="whisper-gpu", segments=segs_big_tail)
+            doc_big_tail = TranscriptDoc(language="zh", origin="asr", provider="funasr:paraformer-zh", segments=segs_big_tail)
             metas_two = chunk_transcript(doc_big_tail, out_dir, max_chars=3200, min_tail_chars=200)
             self.assertEqual(len(metas_two), 2)
             self.assertEqual(metas_two[1].text_char_count, 350)
@@ -602,7 +602,7 @@ class ContentPipelineTests(unittest.TestCase):
                 TranscriptDoc(
                     language="zh",
                     origin="asr",
-                    provider="whisper-gpu",
+                    provider="funasr:paraformer-zh",
                     segments=[TranscriptSegment(id=1, start_sec=0.0, end_sec=3600.0, text="长文内容测试" * 4500)],
                 )
             )

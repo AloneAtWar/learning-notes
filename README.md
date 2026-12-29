@@ -10,7 +10,7 @@
 - **插件化五层内核（`scripts/ln_core/`）**：
   - **Sources（来源层）**：Bilibili、YouTube、百度网盘（内置零依赖 OpenList WebDAV/REST 客户端）、本地音视频/字幕/文本、网页。
   - **Subtitles（字幕层）**：旁挂字幕 → 平台字幕 → 内嵌字幕责任链 + 语言与时长覆盖率门禁（自动拦截截断或错语字幕并回退 ASR）。
-  - **ASR（语音转录层）**：内置 `faster-whisper`（CTranslate2，支持 CUDA 批处理推理 `BatchedInferencePipeline`、OOM 自动降 `batch_size`、全局 GPU 锁、无 PyTorch 轻装 CUDA 运行时与显式降级日志），并支持 `whisper-gpu`、`openai-whisper` 与 OpenAI 兼容 Cloud ASR 回退链。
+  - **ASR（语音转录层）** 委托独立的 [asr-kit](https://github.com/AloneAtWar/asr-kit) CLI 选择模型、调度 GPU 和处理回退。learning-notes 检查转录语言和时长覆盖率，未通过时保留原稿并另存待复核的转录。
   - **Content Pipeline（写作与审计层）**：自由大纲、按纯文本预算分块、`--pending` 断点分批润色、标题方案保序合并（`heading-plan` + `merge`）、四区确定性拼装（导读 / 正文 / 评论原样渲染 / 独立深度分析）、原文覆盖率与分页审计。
   - **Storage Sinks（发布层）**：Obsidian Vault + 白名单 Git 提交、本地 Markdown 目录、Notion；默认只交付草稿，入库强制 `--dry-run` 预览并需 `--yes` 明确确认。
 - **跨会话续做与依赖失效追踪**：`manifest.json` + `work/progress.json` 记录每步产物与哈希，支持断点续做、修改上游自动标脏下游。
@@ -38,11 +38,14 @@ git clone https://github.com/AloneAtWar/learning-notes.git
 # 仅核心 + YAML 解析
 pip install pyyaml
 
-# 开启本地 GPU CUDA 转录（faster-whisper + CUDA 12 / cuDNN 9，无需安装 PyTorch）
-pip install "faster-whisper>=1.1.0" nvidia-cublas-cu12 nvidia-cudnn-cu12
-# 或使用 uv：
-uv sync --extra yaml --extra asr-cuda
+# 仅在需要语音转录时安装 asr-kit 并配置本地引擎
+uv tool install git+https://github.com/AloneAtWar/asr-kit.git
+asr-kit setup --yes
 ```
+
+转录默认用 `--engine auto`。如果配置了云端密钥，本地引擎不可用或转录失败时，自动路由可能把录音发给 `cloud-asr`。仅允许本地处理时，指定 `--engine funasr` 或 `--engine faster-whisper`。可用 `--model` 指定模型，`--batch-size` 接受 `auto` 或正整数。
+
+CLI 依次查找 `ASR_KIT_BIN`、`asr.executable`（可用 `LN_ASR_EXECUTABLE` 覆盖）和 PATH 中的 `asr-kit`。收到 `data.asr_update_available` 提示时可先完成当前任务，再按需执行 `asr-kit update --yes`。设置 `LN_ASR_NO_UPDATE_CHECK=1` 可关闭更新检查。
 
 其他按需工具：
 - **Bilibili / YouTube 抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g opencli`）；无字幕下载 YouTube 媒体时需 `yt-dlp`。
@@ -107,7 +110,7 @@ notes: []
 learning-notes/
 ├── SKILL.md                 # Agent 入口（路由、模式、交付与按需排错）
 ├── config.default.yaml      # 分层默认配置
-├── pyproject.toml           # 打包与可选依赖声明（[yaml] / [asr] / [asr-cuda]）
+├── pyproject.toml           # 打包与可选依赖声明（[yaml] / [dev]）
 ├── references/
 │   └── openlist-setup.md    # 百度网盘 OpenList 按需配置指南
 ├── prompts/

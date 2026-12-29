@@ -16,12 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import ln_cli
 from ln_core.config import load_config
-from ln_core.doctor import probe_whisper_lock, run_doctor
+from ln_core.asr import probe_asr_kit
 from ln_core.errors import ConfigOrAuthError, FallbackError, TransientError
 from ln_core.logging_utils import emit_cli_result
 from ln_core.models import MediaMeta
 from ln_core.registry import PluginRegistry
 from ln_core.retry import RetryPolicy, run_with_retry
+from ln_core.shell import CmdResult
 from ln_core.workspace import Workspace
 
 
@@ -122,56 +123,117 @@ class CoreInfraTests(unittest.TestCase):
                 ws_root = cfg.workspace_root()
             self.assertEqual(ws_root, fake_local / "Temp" / "learning-notes")
 
-    def test_doctor_and_plugins_check_and_whisper_lock_detection(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            lock_file = tmp / "whisper-gpu.lock"
+    def test_asr_environment_overrides(self) -> None:
+        overrides = {
+            "LN_ASR_ENGINE": "faster-whisper", "LN_ASR_MODEL": "tiny",
+            "LN_ASR_DEVICE": "cpu", "LN_ASR_LANGUAGE": "en",
+            "LN_ASR_EXECUTABLE": "custom-asr", "LN_ASR_NO_UPDATE_CHECK": "1",
+        }
+        with mock.patch.dict(os.environ, overrides):
+            asr = load_config().get("asr")
+            for key in ("engine", "model", "device", "language", "executable"):
+                self.assertEqual(asr[key], overrides[f"LN_ASR_{key.upper()}"])
+            self.assertIs(asr["no_update_check"], True)
+            os.environ["LN_ASR_NO_UPDATE_CHECK"] = "false"
+            self.assertIs(load_config().get("asr", "no_update_check"), False)
 
-            # 1. Active lock (current process PID)
-            lock_file.write_text(str(os.getpid()), encoding="utf-8")
-            with mock.patch("ln_core.doctor.tempfile.gettempdir", return_value=str(tmp)), mock.patch.dict(
-                os.environ, {"LOCALAPPDATA": str(tmp / "no_local")}, clear=False
-            ):
-                st_active = probe_whisper_lock()
-            self.assertTrue(st_active["locked"])
-            self.assertEqual(st_active["active_locks"][0]["pid"], os.getpid())
+    def _diagnostics(self, *argv: str) -> dict:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = ln_cli.main([*argv, "--no-network"])
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["command"], argv[0])
+        self.assertLess(len(buf.getvalue().encode("utf-8")), 8192)
+        data = payload["data"]
+        for group in ("sources", "asr_engines", "storage_sinks"):
+            self.assertTrue(data[group])
+            for entry in data[group]:
+                self.assertIn("available", entry)
+                self.assertIn("resolved_path", entry)
+                self.assertIn("auth_source", entry)
+        return payload
 
-            # 2. Stale lock (non-existent PID)
-            lock_file.write_text("99999999", encoding="utf-8")
-            with mock.patch("ln_core.doctor.tempfile.gettempdir", return_value=str(tmp)), mock.patch.dict(
-                os.environ, {"LOCALAPPDATA": str(tmp / "no_local")}, clear=False
-            ):
-                st_stale = probe_whisper_lock()
-            self.assertFalse(st_stale["locked"])
-            self.assertEqual(len(st_stale["stale_locks"]), 1)
-
-            # 3. CLI doctor & plugins --check JSON envelopes
-            for argv, cmd in (
-                (["doctor", "--no-network"], "doctor"),
-                (["plugins", "--check", "--no-network"], "plugins"),
-            ):
-                buf = io.StringIO()
-                with redirect_stdout(buf):
-                    code = ln_cli.main(argv)
-                self.assertEqual(code, 0)
-                payload = json.loads(buf.getvalue())
-                self.assertTrue(payload["ok"])
-                self.assertEqual(payload["command"], cmd)
+    def test_doctor_and_plugins_use_kit_backends_locks_and_cached_notice(self) -> None:
+        update = {"current": "0.1.0", "latest": "0.2.0", "upgrade_cmd": "asr-kit update --yes",
+                  "release_url": "https://github.com/AloneAtWar/asr-kit/releases/tag/v0.2.0"}
+        gpu = {"available": True, "devices": [{"name": "GPU", "memory_free_mb": 6000}]}
+        locks = {"locked": True, "active_locks": [{"pid": 42}], "stale_locks": []}
+        report = {
+            "version": "0.1.0", "hardware": {"nvidia": gpu}, "gpu_locks": locks,
+            "tools": {"ffmpeg": "ffmpeg"},
+            "backends": [
+                {"backend": "faster-whisper", "installed": True, "mode": "isolated",
+                 "python_path": "venv/python", "accelerator": "cuda"},
+                {"backend": "funasr", "installed": False},
+                {"backend": "cloud-asr", "installed": True, "mode": "api",
+                 "api_key_env": "ASR_KEY", "api_key_present": True},
+            ],
+            "models": {"installed_count": 1000, "installed_aliases": ["tiny"] * 1000},
+            "routing": {"fallback_chain": ["funasr", "faster-whisper", "cloud-asr"]},
+            "issues": ["Wait for GPU 0 or select --device cpu."],
+        }
+        with mock.patch("ln_core.asr.engines.find_asr_kit", return_value="asr-kit"), mock.patch(
+            "ln_core.asr.engines.run_cmd"
+        ) as run, mock.patch("ln_core.doctor.probe_gpu") as local_gpu, mock.patch.dict(
+            os.environ, {"LN_ASR_NO_UPDATE_CHECK": "false"}
+        ):
+            for argv in (("doctor",), ("plugins", "--check")):
+                response = {"ok": True, "command": "doctor", "data": dict(report)}
+                if argv[0] == "doctor":
+                    response["update_available"] = update
+                else:
+                    response["data"]["update_available"] = update
+                run.return_value = CmdResult(0, json.dumps(response), "", [])
+                payload = self._diagnostics(*argv)
+                run.assert_called_once_with(["asr-kit", "doctor", "--json", "--no-network"], timeout_sec=15)
+                run.reset_mock()
+                local_gpu.assert_not_called()
                 data = payload["data"]
-                self.assertIn("issues", data)
-                self.assertIn("gpu", data)
-                self.assertIn("whisper_lock", data)
-                for group in ("sources", "asr_engines", "storage_sinks"):
-                    self.assertTrue(data[group])
-                    for entry in data[group]:
-                        self.assertIn("available", entry)
-                        self.assertIn("resolved_path", entry)
-                        self.assertIn("auth_source", entry)
-                wgpu = next(e for e in data["asr_engines"] if e["name"] == "whisper-gpu")
-                self.assertIn("gpu_available", wgpu)
-                self.assertIn("locked", wgpu)
-                # Ensure compact JSON output (< 8 KB so terminal tools won't truncate)
-                self.assertLess(len(buf.getvalue().encode("utf-8")), 8192)
+                self.assertEqual(data["gpu"], gpu)
+                self.assertEqual(data["gpu_locks"], locks)
+                self.assertTrue(data["asr_kit"]["available"])
+                self.assertEqual(data["asr_kit"]["version"], "0.1.0")
+                self.assertEqual(data["asr_update_available"], update)
+                self.assertIn("asr-kit update --yes", payload["warnings"][0])
+                self.assertIn("0.2.0", payload["warnings"][0])
+                self.assertIn(report["issues"][0], [issue["message"] for issue in data["issues"]])
+                engines = data["asr_engines"]
+                self.assertEqual([e["name"] for e in engines], ["faster-whisper", "funasr", "cloud-asr"])
+                self.assertEqual([e["available"] for e in engines], [True, False, True])
+                self.assertEqual(engines[0]["resolved_path"], "venv/python")
+                self.assertEqual(engines[2]["auth_source"], "env:ASR_KEY")
+
+    def test_doctor_and_plugins_missing_asr_kit(self) -> None:
+        gpu = {"available": False, "devices": []}
+        with mock.patch("ln_core.asr.engines.find_asr_kit", return_value=None), mock.patch(
+            "ln_core.asr.engines.run_cmd"
+        ) as run, mock.patch("ln_core.doctor.probe_gpu", return_value=gpu):
+            for argv in (("doctor",), ("plugins", "--check")):
+                payload = self._diagnostics(*argv)
+                data = payload["data"]
+                self.assertEqual(data["gpu"], gpu)
+                self.assertEqual(data["gpu_locks"], {})
+                self.assertFalse(data["asr_kit"]["available"])
+                self.assertFalse(data.get("asr_update_available"))
+                self.assertNotIn("warnings", payload)
+                engine, = data["asr_engines"]
+                self.assertEqual(engine["name"], "asr-kit")
+                self.assertFalse(engine["available"])
+                self.assertIn("uv tool install", engine["issues"][0])
+                self.assertTrue(any("asr-kit setup --yes" in item["message"] for item in data["issues"]))
+            run.assert_not_called()
+
+    def test_asr_kit_probe_handles_timeout_and_update_opt_out(self) -> None:
+        cfg = load_config(cli_overrides={"asr": {"no_update_check": True}})
+        with mock.patch("ln_core.asr.engines.find_asr_kit", return_value="kit"), mock.patch(
+            "ln_core.asr.engines.run_cmd", side_effect=TransientError("Timeout")
+        ) as run:
+            result = probe_asr_kit(cfg)
+        run.assert_called_once_with(["kit", "doctor", "--json", "--no-update-check"], timeout_sec=15)
+        self.assertFalse(result["available"])
+        self.assertIn("Timeout", result["issues"][0])
 
 
 if __name__ == "__main__":

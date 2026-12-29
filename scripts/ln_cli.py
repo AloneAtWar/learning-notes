@@ -62,12 +62,23 @@ def _resolve_workspace(raw: str, config: AppConfig) -> Workspace:
     )
 
 
+def _asr_update_warnings(update: dict[str, Any] | None) -> list[str]:
+    if not isinstance(update, dict) or not update.get("latest"):
+        return []
+    installed = f" (installed {update['current']})" if update.get("current") else ""
+    return [
+        f"asr-kit {update['latest']} is available{installed}. "
+        "After this task, ask before running `asr-kit update --yes`."
+    ]
+
+
 def _cmd_doctor(args: argparse.Namespace, config: AppConfig) -> int:
     report = run_doctor(config, check_network=not getattr(args, "no_network", False))
     emit_cli_result(
         ok=True,
         command="doctor",
         data=report,
+        warnings=_asr_update_warnings(report.get("asr_update_available")),
     )
     return 0
 
@@ -79,6 +90,7 @@ def _cmd_plugins(args: argparse.Namespace, config: AppConfig) -> int:
             ok=True,
             command="plugins",
             data={"checked": True, **report},
+            warnings=_asr_update_warnings(report.get("asr_update_available")),
         )
         return 0
 
@@ -484,22 +496,12 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
         )
 
     out_dir = ws.root / "subtitles" / "asr"
-    opts = TranscribeOptions(
-        model=args.model or str(config.get("asr", "model", default="large-v3-turbo-ct2")),
-        language=args.lang or config.get("asr", "language", default="zh"),
-        device=args.device or str(config.get("asr", "device", default="auto")),
-        device_index=int(config.get("asr", "device_index", default=0)),
-        compute_type=str(config.get("asr", "compute_type", default="float16")),
-        batch_size=(
-            args.batch_size
-            if getattr(args, "batch_size", None) is not None
-            else int(config.get("asr", "batch_size", default=8))
-        ),
-        beam_size=int(config.get("asr", "beam_size", default=5)),
-        vad_filter=bool(config.get("asr", "vad_filter", default=True)),
-        min_silence_duration_ms=int(config.get("asr", "min_silence_duration_ms", default=500)),
-        progress_file=out_dir / "progress.json",
-    )
+    opts = TranscribeOptions.from_config(config, out_dir)
+    opts.model = args.model or opts.model
+    opts.language = args.lang or opts.language
+    opts.device = args.device or opts.device
+    if args.batch_size is not None:
+        opts.batch_size = args.batch_size
     doc, used_engine, attempts = transcribe_with_fallback(
         media_path,
         out_dir,
@@ -508,6 +510,12 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
         options=opts,
         logger=ws.logger,
     )
+    update = doc.track_meta.get("update_available")
+    warnings = list(doc.track_meta.get("asr_kit_warnings") or [])
+    fallback = doc.track_meta.get("fallback_reason")
+    if fallback and fallback not in warnings:
+        warnings.append(str(fallback))
+    warnings.extend(_asr_update_warnings(update))
     meta = ws.load_meta()
     gate_cfg = config.get("subtitles", "language_gate", default={}) or {}
     min_coverage = float(gate_cfg.get("min_coverage_ratio", 0.70))
@@ -533,12 +541,14 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
             "ASR result is empty, mismatched or too short for the recording.",
             code="ASR_TRANSCRIPT_REVIEW",
             suggested_action="Check the input, --lang and --engine before retrying transcribe.",
-            details={"language_gate": gate.to_dict(), "candidate": str(candidate), "attempts": attempts},
+            details={
+                "language_gate": gate.to_dict(), "candidate": str(candidate), "attempts": attempts,
+                **({"asr_update_available": update} if update else {}),
+                **({"warnings": warnings} if warnings else {}),
+            },
         )
     if gate.verdict == "uncertain":
         gate.warnings.append("Mixed or short transcript. Verify the language before writing.")
-    if doc.track_meta.get("fallback_reason"):
-        gate.warnings.append(str(doc.track_meta["fallback_reason"]))
     state = WorkState(ws)
     state.refresh()
     ws.save_transcript(doc, stage="asr")
@@ -554,9 +564,12 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
         data={
             "workspace": str(ws.root),
             "engine": used_engine,
-            "model": opts.model,
+            "model": doc.track_meta.get("asr_kit_model", opts.model),
             "actual_device": doc.track_meta.get("actual_device"),
             "actual_batch_size": doc.track_meta.get("actual_batch_size"),
+            "fallback_reason": fallback,
+            "routing_reason": doc.track_meta.get("routing_reason"),
+            **({"asr_update_available": update} if update else {}),
             "segments": len(doc.segments),
             "text_chars": text_chars,
             "recommended_flow": recommended_flow,
@@ -565,7 +578,7 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
             "language_gate": gate.to_dict(),
             "attempts": attempts,
         },
-        warnings=gate.warnings,
+        warnings=[*gate.warnings, *warnings],
         next_action=next_action,
     )
     return 0
@@ -987,17 +1000,25 @@ def _cmd_publish(args: argparse.Namespace, config: AppConfig) -> int:
     return 0 if result.verified else 1
 
 
+def _batch_size(value: str) -> int | str:
+    if value == "auto":
+        return value
+    if value.isdecimal() and int(value) > 0:
+        return int(value)
+    raise argparse.ArgumentTypeError("Choose auto or a positive integer.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ln_cli.py", description="learning-notes v4 layered adaptive pipeline CLI")
     parser.add_argument("--config", type=Path, default=None, help="Explicit config YAML/JSON path")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Run live environment self-check (sources, ASR, sinks, GPU, lock, tools)")
-    p_doc.add_argument("--no-network", action="store_true", help="Skip localhost OpenList HTTP health probe")
+    p_doc.add_argument("--no-network", action="store_true", help="Skip the OpenList health probe and online asr-kit update check")
 
     p_plug = sub.add_parser("plugins", help="List all registered adapters, engines, profiles, mixins, and sinks")
     p_plug.add_argument("--check", action="store_true", help="Include live availability, paths, auth sources, GPU & lock check (same as `doctor`)")
-    p_plug.add_argument("--no-network", action="store_true", help="Skip localhost OpenList HTTP health probe when used with --check")
+    p_plug.add_argument("--no-network", action="store_true", help="Skip network probes when used with --check")
 
     sub.add_parser("config", help="Show resolved layered configuration")
 
@@ -1023,15 +1044,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tr = sub.add_parser(
         "transcribe",
-        help="Transcribe media via pluggable ASR engine + fallback chain (writes progress to subtitles/asr/progress.json)",
+        help="Transcribe media with asr-kit (writes progress to subtitles/asr/progress.json)",
     )
     p_tr.add_argument("workspace", help="Workspace path or ID")
     p_tr.add_argument("--media", default=None, help="Explicit local media file path")
-    p_tr.add_argument("--engine", default=None, help="Explicit ASR engine (faster-whisper/whisper-gpu/openai-whisper/cloud-asr)")
-    p_tr.add_argument("--model", default=None, help="ASR model name or HF CT2 repo ID (e.g. large-v3-turbo-ct2, large-v3, medium)")
+    p_tr.add_argument("--engine", default=None, help="asr-kit backend (auto, faster-whisper, funasr, cloud-asr) or registered plugin")
+    p_tr.add_argument("--model", default=None, help="asr-kit model (auto, model alias or repository ID)")
     p_tr.add_argument("--lang", default=None, help="Spoken language code (e.g. zh, en)")
     p_tr.add_argument("--device", default=None, help="Device override (auto/cuda/cpu)")
-    p_tr.add_argument("--batch-size", type=int, default=None, help="Batched inference size on CUDA (default: 8; 1 disables batching)")
+    p_tr.add_argument("--batch-size", type=_batch_size, default=None, help="asr-kit batch size (auto or a positive integer)")
 
     p_chunk = sub.add_parser("chunk", help="Slice canonical transcript into numbered work chunks")
     p_chunk.add_argument("workspace", help="Workspace path or ID")
@@ -1225,9 +1246,13 @@ def main(argv: list[str] | None = None) -> int:
             if log_path
             else "Run `ln_cli.py doctor` or `<subcommand> --help` to diagnose."
         )
+        review = exc.details if exc.code == "ASR_TRANSCRIPT_REVIEW" else {}
+        update = review.get("asr_update_available")
         emit_cli_result(
             ok=False,
             command=cmd,
+            data={"asr_update_available": update} if update else None,
+            warnings=review.get("warnings"),
             error=err_dict,
             next_action=exc.suggested_action or fallback_action,
         )

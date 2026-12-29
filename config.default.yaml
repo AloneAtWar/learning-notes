@@ -56,30 +56,19 @@ subtitles:
     min_coverage_ratio: 0.70
 
 asr:
-  default_engine: faster-whisper
-  fallback_chain:
-    - faster-whisper
-    - whisper-gpu
-    - openai-whisper
-    - cloud-asr
-  model: large-v3-turbo-ct2
-  model_aliases:
-    large-v3-turbo-ct2: deepdml/faster-whisper-large-v3-turbo-ct2
+  executable: ""
+  engine: auto
+  model: auto
   language: zh
   device: auto
   device_index: 0
-  compute_type: float16
-  batch_size: 8
+  compute_type: auto
+  batch_size: auto
   beam_size: 5
   vad_filter: true
   min_silence_duration_ms: 500
-  engines:
-    whisper-gpu:
-      executable: ""
-    cloud-asr:
-      base_url: https://api.openai.com/v1
-      api_key_env: OPENAI_API_KEY
-      model: whisper-1
+  lock_timeout_sec: 600
+  no_update_check: false
 
 content:
   default_profile: full-polish

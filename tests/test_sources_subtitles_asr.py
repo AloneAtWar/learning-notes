@@ -6,6 +6,7 @@ import base64
 import http.server
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -21,15 +22,15 @@ import ln_cli
 from ln_core.asr import (
     ASR_REGISTRY,
     ASREngine,
-    FasterWhisperPythonEngine,
-    StandardWhisperEngine,
+    AsrKitEngine,
     TranscribeOptions,
-    WhisperGpuEngine,
+    find_asr_kit,
     transcribe_with_fallback,
 )
 from ln_core.config import load_config
 from ln_core.errors import ConfigOrAuthError, FallbackError, TransientError
 from ln_core.models import MediaMeta, TranscriptDoc, TranscriptSegment
+from ln_core.shell import CmdResult
 from ln_core.sources import BaiduNetdiskAdapter, YouTubeAdapter, resolve_source_adapter
 from ln_core.sources.baidu_netdisk import (
     OpenListClient,
@@ -289,7 +290,7 @@ class SourcesSubtitlesASRTests(unittest.TestCase):
         self.assertAlmostEqual(doc.segments[0].start_sec, 0.08)
         self.assertAlmostEqual(doc.segments[1].end_sec, 5.10)
 
-        # 2. whisper-gpu mixed MM:SS.mm and HH:MM:SS.mm SRT in the same file
+        # 2. Mixed MM:SS.mm and HH:MM:SS.mm SRT in the same file
         mixed_srt = (
             "1\n00:02.00 --> 00:05.50\n开场白\n\n"
             "2\n01:10:22.00 --> 01:10:25.50\n一小时后的结语\n"
@@ -403,50 +404,153 @@ class SourcesSubtitlesASRTests(unittest.TestCase):
             ASR_REGISTRY._entries.pop("_test_fail", None)
             ASR_REGISTRY._entries.pop("_test_ok", None)
 
-    def test_default_model_and_turbo_ct2_alias_resolution(self) -> None:
-        self.assertEqual(self.config.get("asr", "model"), "large-v3-turbo-ct2")
-        self.assertEqual(TranscribeOptions().model, "large-v3-turbo-ct2")
+    def test_asr_kit_discovery_and_missing_installation(self) -> None:
+        cfg = load_config(cli_overrides={"asr": {"executable": "custom-asr"}})
+        self.assertIsInstance(ASR_REGISTRY.create("asr-kit", cfg), AsrKitEngine)
+        with mock.patch.dict(os.environ, {"ASR_KIT_BIN": "env-asr"}), mock.patch(
+            "ln_core.asr.engines.shutil.which", side_effect=lambda name: name
+        ):
+            self.assertEqual(find_asr_kit(cfg), "env-asr")
+            del os.environ["ASR_KIT_BIN"]
+            self.assertEqual(find_asr_kit(cfg), "custom-asr")
+            self.assertEqual(find_asr_kit(), "asr-kit")
+            self.assertTrue(AsrKitEngine(cfg).is_available())
+        with mock.patch("ln_core.asr.engines.shutil.which", return_value=None):
+            self.assertFalse(AsrKitEngine(cfg).is_available())
+            with self.assertRaises(ConfigOrAuthError) as ctx:
+                transcribe_with_fallback(Path("missing.wav"), Path("unused"), cfg, engine_name="auto")
+        self.assertEqual(ctx.exception.code, "ASR_KIT_NOT_INSTALLED")
+        self.assertIn("uv tool install", ctx.exception.suggested_action)
+        self.assertIn("asr-kit setup --yes", ctx.exception.suggested_action)
 
-        fw = FasterWhisperPythonEngine(self.config)
-        self.assertEqual(
-            fw.resolve_model_id("large-v3-turbo-ct2"),
-            "deepdml/faster-whisper-large-v3-turbo-ct2",
-        )
-        self.assertEqual(fw.resolve_model_id("large-v3"), "large-v3")
-
-        custom_cfg = load_config(
-            cli_overrides={"asr": {"model_aliases": {"my-ct2": "org/my-whisper-ct2"}}}
-        )
-        self.assertEqual(
-            WhisperGpuEngine(custom_cfg).resolve_model_id("my-ct2"),
-            "org/my-whisper-ct2",
-        )
-
-        # Standard openai-whisper CLI falls back large-v3-turbo-ct2 -> large-v3-turbo
+    def test_asr_kit_json_transcript_and_explicit_options(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            media = root / "sample.mp4"
-            media.write_bytes(b"0")
-            out_dir = root / "out"
-            out_dir.mkdir()
-            (out_dir / "sample.srt").write_text(
-                "1\n00:00:00,000 --> 00:00:02,000\n测试字幕\n",
-                encoding="utf-8",
+            media = Path(td) / "访谈 第一节.wav"
+            out = Path(td) / "ASR output"
+            path = Path(td) / "结果.json"
+            runtime = {"actual_device": "cpu", "batch_size": 1, "fallback_reason": "GPU memory low"}
+            update = {"current": "0.1.0", "latest": "0.2.0", "upgrade_cmd": "asr-kit update --yes"}
+            transcript = {
+                "schema_version": "1.0", "language": "zh", "detected_language": "zh",
+                "origin": "asr", "provider": "faster-whisper", "audio_duration_sec": 8,
+                "segment_count": 2, "diarization": {"enabled": True}, "runtime_meta": runtime,
+                "segments": [
+                    {"id": 1, "start_sec": 0.1, "end_sec": 4.3, "text": "你好。", "speaker": "嘉宾"},
+                    {"id": 2, "start_sec": 4.3, "end_sec": 8, "text": "再见。", "speaker": None},
+                ],
+            }
+            path.write_text(json.dumps(transcript, ensure_ascii=False), encoding="utf-8-sig")
+            attempts = [{"engine": "faster-whisper", "status": "ok"}]
+            response = {
+                "ok": True, "command": "transcribe",
+                "data": {"engine": "faster-whisper", "model": "small", "routing_reason": "explicit",
+                         "attempts": attempts, "outputs": {"json": str(path)}, "runtime_meta": runtime},
+                "warnings": ["精度已调整"], "update_available": update,
+            }
+            opts = TranscribeOptions(
+                model="small", language="zh", device="auto", device_index=1, compute_type="float16",
+                batch_size=4, beam_size=3, vad_filter=False, min_silence_duration_ms=200,
+                progress_file=out / "progress.json", lock_timeout_sec=0, no_update_check=True,
             )
-            captured_argv: list[str] = []
+            result = CmdResult(0, "\ufeff" + json.dumps(response, ensure_ascii=False), "progress", [])
+            with mock.patch("ln_core.asr.engines.find_asr_kit", return_value="asr-kit"), mock.patch(
+                "ln_core.asr.engines.run_cmd", return_value=result
+            ) as run:
+                doc, used, actual = transcribe_with_fallback(
+                    media, out, self.config, engine_name="faster-whisper", options=opts
+                )
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:7], ["asr-kit", "transcribe", str(media), "--format", "json", "--out-dir", str(out)])
+            self.assertIn("--json", argv)
+            self.assertNotIn(" ", argv[argv.index("--output-stem") + 1])
+            for flag, value in {
+                "--engine": "faster-whisper", "--model": "small", "--lang": "zh", "--device": "auto",
+                "--device-index": "1", "--compute-type": "float16", "--batch-size": "4", "--beam-size": "3",
+                "--min-silence-duration-ms": "200", "--progress-file": str(opts.progress_file), "--lock-timeout": "0",
+            }.items():
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            self.assertIn("--no-vad", argv)
+            self.assertIn("--no-update-check", argv)
+            self.assertNotIn("--vad", argv)
+            self.assertEqual((used, actual), ("faster-whisper", attempts))
+            self.assertEqual((doc.provider, doc.origin, doc.language), ("faster-whisper:small", "asr", "zh"))
+            self.assertTrue(doc.needs_asr_review)
+            self.assertEqual(doc.segments[0], TranscriptSegment(1, 0.1, 4.3, "你好。", "嘉宾"))
+            self.assertIsNone(doc.segments[1].speaker)
+            self.assertEqual(doc.track_meta["runtime_meta"], runtime)
+            self.assertEqual(doc.track_meta["actual_device"], "cpu")
+            self.assertEqual(doc.track_meta["actual_batch_size"], 1)
+            self.assertEqual(doc.track_meta["fallback_reason"], "GPU memory low")
+            self.assertEqual(doc.track_meta["routing_reason"], "explicit")
+            self.assertEqual(doc.track_meta["asr_kit_warnings"], ["精度已调整"])
+            self.assertEqual(doc.track_meta["update_available"], update)
 
-            def _fake_run(argv, **kwargs):
-                captured_argv.extend(argv)
-                return mock.Mock(returncode=0, stdout="", stderr="")
+    def test_asr_kit_backend_routing_and_defaults(self) -> None:
+        self.assertIsNone(TranscribeOptions().model)
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "ln_core.asr.engines.find_asr_kit", return_value="asr-kit"
+        ), mock.patch("ln_core.asr.engines.run_cmd") as run:
+            out = Path(td)
+            path = out / "output.json"
+            path.write_text('{"schema_version":"1.0","language":"zh","segments":[]}', encoding="utf-8")
+            for backend in ("auto", "funasr", "cloud-asr", "faster-whisper", "asr-kit"):
+                with self.subTest(backend=backend):
+                    actual = backend if backend in ("faster-whisper", "cloud-asr") else "funasr"
+                    data = {"engine": actual, "model": "resolved", "outputs": {"json": str(path)}}
+                    run.return_value = CmdResult(0, json.dumps({"ok": True, "data": data}), "", [])
+                    cfg = load_config(cli_overrides={"asr": {"engine": backend, "model": "auto"}})
+                    doc, used, attempts = transcribe_with_fallback(out / "progress.mp3", out, cfg)
+                    self.assertEqual((used, attempts[0]["engine"]), (actual, actual))
+                    self.assertNotIn("update_available", doc.track_meta)
+                    argv = run.call_args.args[0]
+                    if backend == "asr-kit":
+                        self.assertNotIn("--engine", argv)
+                    else:
+                        self.assertEqual(argv[argv.index("--engine") + 1], backend)
+                    self.assertNotIn("--model", argv)
+                    self.assertEqual(argv[argv.index("--batch-size") + 1], "auto")
+                    self.assertEqual(argv[argv.index("--device-index") + 1], "0")
+                    self.assertEqual(argv[argv.index("--lock-timeout") + 1], "600")
+                    self.assertIn("--vad", argv)
+                    self.assertNotEqual(argv[argv.index("--output-stem") + 1], "progress")
 
-            std = StandardWhisperEngine(self.config)
-            with mock.patch("shutil.which", return_value="whisper"), mock.patch(
-                "ln_core.asr.engines.run_cmd", side_effect=_fake_run
+    def test_asr_kit_error_envelope_preserves_advice_and_details(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "ln_core.asr.engines.find_asr_kit", return_value="asr-kit"
+        ), mock.patch("ln_core.asr.engines.run_cmd") as run:
+            for code, error_type, status in (
+                ("GPU_LOCKED", TransientError, 2),
+                ("ALL_ASR_FAILED", FallbackError, 1),
+                ("CONFIG_ERROR", ConfigOrAuthError, 0),
             ):
-                doc = std.transcribe(media, out_dir, TranscribeOptions())
-            self.assertIn("--model", captured_argv)
-            self.assertEqual(captured_argv[captured_argv.index("--model") + 1], "large-v3-turbo")
-            self.assertEqual(doc.provider, "openai-whisper:large-v3-turbo-ct2")
+                with self.subTest(code=code):
+                    error = {
+                        "code": code, "message": "识别失败", "retryable": error_type is TransientError,
+                        "fallbackable": error_type is FallbackError, "suggested_action": "Check the engine.",
+                        "details": {"pid": 42, "attempts": [{"engine": "funasr"}]},
+                    }
+                    run.return_value = CmdResult(status, json.dumps({"ok": False, "error": error}), "", [])
+                    with self.assertRaises(error_type) as ctx:
+                        transcribe_with_fallback(Path(td) / "input.mp3", Path(td), self.config, engine_name="auto")
+                    exc = ctx.exception
+                    self.assertEqual((exc.code, str(exc)), (code, error["message"]))
+                    self.assertEqual(exc.fallbackable, error["fallbackable"])
+                    self.assertEqual(exc.suggested_action, error["suggested_action"])
+                    self.assertEqual(exc.details, error["details"])
+
+    def test_asr_kit_invalid_response_or_unreadable_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "ln_core.asr.engines.find_asr_kit", return_value="asr-kit"
+        ), mock.patch("ln_core.asr.engines.run_cmd") as run:
+            for status, output, code in (
+                (0, "bad json", "ASR_KIT_INVALID_RESPONSE"),
+                (1, '{"ok":true,"data":{}}', "ASR_KIT_FAILED"),
+                (0, '{"ok":true,"data":{}}', "ASR_KIT_INVALID_TRANSCRIPT"),
+            ):
+                run.return_value = CmdResult(status, output, "", [])
+                with self.assertRaises(ConfigOrAuthError) as ctx:
+                    AsrKitEngine(self.config).transcribe(Path("sample.wav"), Path(td), TranscribeOptions())
+                self.assertEqual(ctx.exception.code, code)
 
     def test_fetch_download_on_miss_backfills_duration_and_retries_embedded_subtitle(self) -> None:
         from ln_core.sources.base import SourceAdapter
@@ -745,120 +849,6 @@ class SourcesSubtitlesASRTests(unittest.TestCase):
         self.assertEqual(comments[1].author, "viewer2")
         self.assertEqual(comments[1].likes, 15000)
         self.assertEqual(comments[1].replies, 0)
-
-    def test_faster_whisper_gpu_lock_batched_oom_stepdown_and_explicit_cpu_fallback(self) -> None:
-        import os
-        import types
-        from ln_core.asr.engines import acquire_gpu_lock, probe_faster_whisper_cuda
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            lock_file = root / "whisper-gpu.lock"
-
-            # 1. GPU lock blocks live foreign PID and cleans up stale dead PID
-            lock_file.write_text("99999999", encoding="utf-8")
-            with acquire_gpu_lock(lock_file) as lp:
-                self.assertEqual(lp.read_text(encoding="utf-8").strip(), str(os.getpid()))
-            self.assertFalse(lock_file.exists())
-
-            lock_file.write_text("424242", encoding="utf-8")
-            with mock.patch("ln_core.asr.engines.is_pid_alive", return_value=True):
-                with self.assertRaises(TransientError) as ctx_lock:
-                    with acquire_gpu_lock(lock_file):
-                        pass
-            self.assertEqual(ctx_lock.exception.code, "WHISPER_GPU_LOCKED")
-            lock_file.unlink()
-
-            media = root / "lesson.mp4"
-            media.write_bytes(b"0")
-            out_dir = root / "out"
-            out_dir.mkdir()
-
-            # 2. BatchedInferencePipeline steps down batch_size on CUDA OOM (8 -> 4) & writes atomic progress
-            seen_batches: list[int] = []
-
-            class _FakeSeg:
-                def __init__(self, start: float, end: float, text: str) -> None:
-                    self.start = start
-                    self.end = end
-                    self.text = text
-
-            class _FakeInfo:
-                language = "zh"
-                duration = 12.0
-
-            class _FakeModel:
-                def __init__(self, model_id, **kwargs) -> None:
-                    self.model_id = model_id
-                    self.kwargs = kwargs
-
-                def transcribe(self, path, **kwargs):
-                    seen_batches.append(1)
-                    return iter([_FakeSeg(0.0, 12.0, "单流保底转录内容")]), _FakeInfo()
-
-            class _FakeBatched:
-                def __init__(self, model) -> None:
-                    self.model = model
-
-                def transcribe(self, path, *, batch_size=8, **kwargs):
-                    seen_batches.append(batch_size)
-                    if batch_size >= 8:
-                        raise RuntimeError("CUDA out of memory while allocating buffer")
-                    return iter([_FakeSeg(0.0, 12.0, "批处理降档成功输出")]), _FakeInfo()
-
-            fake_fw = types.SimpleNamespace(WhisperModel=_FakeModel, BatchedInferencePipeline=_FakeBatched)
-            fw = FasterWhisperPythonEngine(self.config)
-            prog = out_dir / "progress.json"
-            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw}), mock.patch(
-                "ln_core.asr.engines.gpu_lock_path", return_value=lock_file
-            ):
-                doc = fw.transcribe(
-                    media,
-                    out_dir,
-                    TranscribeOptions(device="cuda", batch_size=8, progress_file=prog),
-                )
-            self.assertEqual(seen_batches, [8, 4])
-            self.assertEqual(doc.track_meta["actual_device"], "cuda")
-            self.assertEqual(doc.track_meta["actual_batch_size"], 4)
-            self.assertTrue(doc.track_meta["batched"])
-            self.assertNotIn("fallback_reason", doc.track_meta)
-            self.assertFalse(lock_file.exists())
-            self.assertEqual(json.loads(prog.read_text(encoding="utf-8"))["batch_size"], 4)
-
-            # 3. Explicit CUDA init failure on device="auto" records fallback_reason (never silent!)
-            class _FailCudaModel(_FakeModel):
-                def __init__(self, model_id, **kwargs) -> None:
-                    if kwargs.get("device") == "cuda":
-                        raise RuntimeError("Could not load library cudnn_ops64_9.dll")
-                    super().__init__(model_id, **kwargs)
-
-            fake_fw_fail = types.SimpleNamespace(WhisperModel=_FailCudaModel, BatchedInferencePipeline=_FakeBatched)
-            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw_fail}), mock.patch(
-                "ln_core.asr.engines.gpu_lock_path", return_value=lock_file
-            ):
-                doc_fb = fw.transcribe(media, out_dir, TranscribeOptions(device="auto", batch_size=8))
-            self.assertEqual(doc_fb.track_meta["actual_device"], "cpu")
-            self.assertEqual(doc_fb.track_meta["actual_compute_type"], "int8")
-            self.assertIn("cudnn_ops64_9.dll", doc_fb.track_meta["fallback_reason"])
-
-            # 4. Explicit device="cuda" MUST fail loudly rather than silently switching to CPU
-            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw_fail}), mock.patch(
-                "ln_core.asr.engines.gpu_lock_path", return_value=lock_file
-            ):
-                with self.assertRaises(FallbackError) as ctx_cuda:
-                    fw.transcribe(media, out_dir, TranscribeOptions(device="cuda"))
-            self.assertEqual(ctx_cuda.exception.code, "FASTER_WHISPER_INIT_FAILED")
-
-            # 5. probe_faster_whisper_cuda flags missing cuBLAS/cuDNN when CTranslate2 detects CUDA GPU
-            fake_ct2 = types.SimpleNamespace(get_cuda_device_count=lambda: 1)
-            fake_spec = mock.Mock(origin="C:/fake/faster_whisper/__init__.py")
-            with mock.patch("importlib.util.find_spec", side_effect=lambda name: fake_spec if name == "faster_whisper" else None), \
-                 mock.patch.dict(sys.modules, {"ctranslate2": fake_ct2}):
-                probe = probe_faster_whisper_cuda()
-            self.assertTrue(probe["installed"])
-            self.assertEqual(probe["ctranslate2_cuda_devices"], 1)
-            self.assertFalse(probe["cuda_ready"])
-            self.assertTrue(any("nvidia-cublas-cu12" in msg for msg in probe["issues"]))
 
 
 if __name__ == "__main__":
