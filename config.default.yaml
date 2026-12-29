@@ -1,0 +1,106 @@
+# learning-notes v1.0 默认配置
+# 优先级：config.default.yaml < ~/.config/learning-notes/config.yaml（纯可选） < <workspace>/.learning-notes.yaml < LN_* 环境变量 < CLI 参数
+# 设计原则：临时目录与发布存储目录优先通过 CLI 参数显式传递（--workspace / --target / --vault / --output-dir），无需维护个人全局配置
+
+workspace:
+  # auto = Windows 下优先使用持久化 %LOCALAPPDATA%\Temp\learning-notes（避免沙箱会话 TEMP 易失），其余平台使用 OS tempdir；
+  # 跨会话续传或指定位置时直接传 CLI `--workspace <path>`
+  root: auto
+
+logging:
+  level: info
+
+retry:
+  max_attempts: 3
+  base_delay_sec: 3.0
+  backoff_factor: 2.0
+  max_delay_sec: 30.0
+
+sources:
+  opencli:
+    prefer_windows_in_wsl: true
+    # windows_workdir: /mnt/c/Users/<your_windows_user>
+  bilibili:
+    default_quality: 480p
+  youtube:
+    # yt-dlp 下载媒体时的 JS 运行时：auto（检测到 node 自动传 --js-runtimes node）| node | deno | none
+    js_runtime: auto
+    # 可选：YouTube 无字幕需 yt-dlp 下载走 ASR 时，如遇 bot 校验可配置 Netscape cookies 文件或浏览器名
+    cookies_file: ""
+    cookies_from_browser: ""
+  # 百度网盘适配器（内置 OpenList WebDAV + REST API 客户端，配置指南见 references/openlist-setup.md）
+  # 密码 OPENLIST_PASS 统一从 ~/.openlist.env、~/.config/learning-notes/.env 或环境变量读取，不要写入仓库配置
+  baidu_netdisk:
+    url: ""
+    user: ""
+    mount_prefix: ""
+    openlist_bin: ""
+    env_file: ""
+    auto_start: true
+    keep_running: false
+    start_timeout: 20.0
+    download_timeout: 1800
+    max_depth: 4
+    refresh: false
+
+subtitles:
+  # 字幕获取责任链优先级
+  provider_order:
+    - sidecar
+    - platform
+    - embedded
+  language_gate:
+    min_letters: 50
+    zh_pass: 0.55
+    zh_fail: 0.25
+    min_coverage_ratio: 0.70
+
+asr:
+  default_engine: faster-whisper
+  fallback_chain:
+    - faster-whisper
+    - whisper-gpu
+    - openai-whisper
+    - cloud-asr
+  model: large-v3-turbo-ct2
+  model_aliases:
+    large-v3-turbo-ct2: deepdml/faster-whisper-large-v3-turbo-ct2
+  language: zh
+  device: auto
+  device_index: 0
+  compute_type: float16
+  batch_size: 8
+  beam_size: 5
+  vad_filter: true
+  min_silence_duration_ms: 500
+  engines:
+    whisper-gpu:
+      executable: ""
+    cloud-asr:
+      base_url: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+      model: whisper-1
+
+content:
+  default_profile: full-polish
+  chunk_max_chars: 3200
+  batch_size: 3  # prepare --pending 每批最多返回的正文包数
+  min_tail_chars: 200
+  comments_max_items: 20
+  glossary_dirs:
+    - glossaries
+
+storage:
+  # obsidian-git | local-md | notion
+  default_sink: obsidian-git
+  obsidian:
+    # 可留空：调用 publish 时直接传绝对路径 `--target <path>`（自动向上探测 .obsidian/ 或 .git/ 作为 Vault 根），或显式传 `--vault <path>`
+    vault_path: ""
+    notes_subdir: 学习笔记
+  local_md:
+    # 留空：调用 publish 时通过 `--output-dir <dir>` 或绝对路径 `--target <path>` 显式指定，避免误写当前代码仓库
+    output_dir: ""
+  notion:
+    api_key_env: NOTION_API_KEY
+    parent_page_id: ""
+    notion_version: "2022-06-28"

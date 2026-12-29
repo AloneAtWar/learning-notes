@@ -1,0 +1,27 @@
+name: inline-raw
+body_uses_h2: true
+body_heading: "## 视频内容整理"
+body_heading_aliases:
+  - "## 内容整理"
+deep_analysis_heading: "## 深度分析"
+required_headings:
+  - "## 深度分析"
+forbidden_headings:
+  - "## 完整中文转录（AI校正版）"
+  - "## 完整转录"
+forbid_time_scaffolding: false
+advisory_heading_counts: true
+min_major_headings: 2
+require_sub_headings: true
+min_avg_chars_per_heading: 320
+max_sub_per_major: 6
+short_heading_max_chars: 180
+short_heading_warn_count: 3
+warn_excessive_deep_headings: true
+warn_front_clutter_h2: true
+warn_skipped_heading_level: true
+warn_repeated_analysis_prefix: true
+warn_meta_prompt_leak: true
+warn_mixed_evidence_tag: true
+min_punctuation_ratio: 0.0
+min_bold: 0

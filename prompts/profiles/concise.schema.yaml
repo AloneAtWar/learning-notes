@@ -1,0 +1,23 @@
+name: concise
+body_uses_h2: true
+body_heading: "## 核心内容提炼"
+deep_analysis_heading: "## 深度分析"
+required_headings:
+  - "## 深度分析"
+forbidden_headings: []
+forbid_time_scaffolding: true
+advisory_heading_counts: true
+min_major_headings: 2
+require_sub_headings: false
+min_avg_chars_per_heading: 200
+max_sub_per_major: 6
+short_heading_max_chars: 120
+short_heading_warn_count: 4
+warn_excessive_deep_headings: true
+warn_front_clutter_h2: true
+warn_skipped_heading_level: true
+warn_repeated_analysis_prefix: true
+warn_meta_prompt_leak: true
+warn_mixed_evidence_tag: true
+min_punctuation_ratio: 0.015
+min_bold: 4
