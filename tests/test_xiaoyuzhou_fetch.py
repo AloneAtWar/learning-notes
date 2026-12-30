@@ -215,6 +215,43 @@ class XiaoyuzhouFetchTests(unittest.TestCase):
             any(a.get("code") == "XIAOYUZHOU_TRANSCRIPT_AUTH_REQUIRED" for a in data["subtitle_attempts"])
         )
 
+    def test_disconnected_bridge_transcript_falls_back_to_audio_download(self) -> None:
+        audio_file = self.ws / "media" / f"{EID}_demo.m4a"
+
+        def fake_opencli(args: list[str], *, timeout_sec: float = 120.0) -> str:
+            sub = args[1]
+            if sub == "episode":
+                return json.dumps({"ok": True, "data": EPISODE_PAYLOAD}, ensure_ascii=False)
+            if sub == "transcript":
+                raise ConfigOrAuthError(
+                    "opencli browser bridge is not connected.",
+                    code="OPENCLI_BRIDGE_DISCONNECTED",
+                )
+            if sub == "download":
+                audio_file.parent.mkdir(parents=True, exist_ok=True)
+                audio_file.write_bytes(b"fake-m4a-audio-payload")
+                return json.dumps(
+                    {"ok": True, "data": {"eid": EID, "status": "success", "file": str(audio_file)}},
+                    ensure_ascii=False,
+                )
+            raise AssertionError(f"Unexpected opencli call: {args}")
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(XiaoyuzhouAdapter, "_run_opencli", side_effect=fake_opencli),
+            mock.patch("ln_core.subtitles.chain.shutil.which", return_value=None),
+            redirect_stdout(buf),
+        ):
+            rc = ln_cli.main(["fetch", EPISODE_URL, "--workspace", str(self.ws), "--download-on-miss"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        data = json.loads(buf.getvalue())["data"]
+        self.assertFalse(data["subtitle_acquired"])
+        self.assertTrue(data["needs_asr"])
+        self.assertEqual(data["media_files"], [str(audio_file)])
+        self.assertTrue(
+            any(a.get("code") == "XIAOYUZHOU_TRANSCRIPT_BRIDGE_DISCONNECTED" for a in data["subtitle_attempts"])
+        )
+
     def test_short_link_names_workspace_using_resolved_eid(self) -> None:
         ws_root = self.tmp / "ws-root"
 
@@ -316,6 +353,8 @@ class XiaoyuzhouFetchTests(unittest.TestCase):
                 xyz_present = next(s for s in rep_present["sources"] if s["name"] == "xiaoyuzhou")
                 self.assertTrue(xyz_present["available"])
                 self.assertTrue(xyz_present["details"]["plugin_installed"])
+                self.assertIn("browser-cookie", xyz_present["auth_source"])
+                self.assertNotIn("credentials_path", xyz_present["details"])
                 self.assertFalse(xyz_present.get("issues"))
 
 

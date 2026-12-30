@@ -213,36 +213,32 @@ def _probe_sources(
             )
             user_override_dir = opencli_home / "clis" / "xiaoyuzhou"
             plugin_installed = bool(xyz_plugin["installed"]) or user_override_dir.is_dir()
-            cred_file = opencli_home / "xiaoyuzhou.json"
-            has_credentials = cred_file.is_file()
             issues = []
             if not opencli_avail:
                 issues.append(
                     f"opencli not found in PATH; install via `{OPENCLI_INSTALL_CMD}` "
                     f"and `{XIAOYUZHOU_PLUGIN_INSTALL_CMD}`"
                 )
-            elif not plugin_installed and not has_credentials:
+            elif not plugin_installed:
                 issues.append(
-                    f"Recommended opencli plugin `{XIAOYUZHOU_PLUGIN_NAME}` is not installed "
-                    "(built-in `opencli xiaoyuzhou` requires local credentials); "
+                    f"Recommended opencli plugin `{XIAOYUZHOU_PLUGIN_NAME}` is not installed; "
                     f"install via `{XIAOYUZHOU_PLUGIN_INSTALL_CMD}` "
-                    "(and optionally run `opencli xiaoyuzhou login` for official AI transcripts)."
+                    "(public SSR works without login; sign in at xiaoyuzhoufm.com in your browser for official AI transcripts)."
                 )
             auth_source = (
-                f"credentials ({cred_file})"
-                if has_credentials
-                else (f"public-ssr ({XIAOYUZHOU_PLUGIN_NAME} plugin)" if plugin_installed else None)
+                f"public-ssr + browser-cookie ({XIAOYUZHOU_PLUGIN_NAME} plugin)"
+                if (opencli_avail and plugin_installed)
+                else None
             )
             results.append(
                 {
                     "name": name,
-                    "available": opencli_avail and (plugin_installed or has_credentials),
+                    "available": opencli_avail and plugin_installed,
                     "resolved_path": xyz_plugin["path"] or opencli_info["resolved_path"],
                     "auth_source": auth_source,
                     "details": {
                         "plugin_installed": plugin_installed,
-                        "credentials_present": has_credentials,
-                        "credentials_path": str(cred_file),
+                        "transcript_auth": "browser-cookie (in-memory, no local token file)",
                     },
                     **({"issues": issues} if issues else {}),
                 }
