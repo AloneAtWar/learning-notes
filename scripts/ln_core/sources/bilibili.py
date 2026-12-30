@@ -7,108 +7,19 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..errors import ConfigOrAuthError, FallbackError, TransientError
+from ..errors import ConfigOrAuthError, FallbackError
 from ..models import CommentItem, MediaMeta, TranscriptDoc
-from ..retry import RetryPolicy, run_with_retry
-from ..shell import resolve_opencli_invocation, run_cmd
 from ..subtitles.parsers import parse_opencli_bilibili_json
+from ._opencli import (
+    check_opencli_errors as _check_opencli_errors,
+    extract_json_payload as _extract_json_payload,
+    parse_duration_sec as _parse_duration_sec,
+    run_opencli_command,
+    unwrap_opencli_envelope as _unwrap_opencli_envelope,
+)
 from .base import SourceAdapter
 
 BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{8,14})\b")
-
-
-def _extract_json_payload(stdout: str) -> Any:
-    """Parse JSON safely from stdout, skipping any leading non-JSON banner lines."""
-    text = stdout.strip()
-    if not text:
-        raise TransientError(
-            "opencli returned empty output",
-            code="OPENCLI_EMPTY",
-            suggested_action="Retry the fetch or run `ln_cli.py doctor` to verify opencli and its browser bridge.",
-        )
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Find the first '[' or '{' and attempt strict JSONDecoder parsing
-        decoder = json.JSONDecoder()
-        for idx, ch in enumerate(text):
-            if ch in "[{":
-                try:
-                    obj, _ = decoder.raw_decode(text[idx:])
-                    return obj
-                except json.JSONDecodeError:
-                    continue
-        raise TransientError(
-            f"Failed to decode JSON from opencli output: {text[:160]}",
-            code="OPENCLI_BAD_JSON",
-            suggested_action="Run `ln_cli.py doctor` to verify opencli version/bridge status, then retry.",
-        )
-
-
-def _unwrap_opencli_envelope(payload: Any) -> Any:
-    """Unwrap OpenCLI v2 ``{"ok": true, "data": ...}`` envelopes transparently."""
-    if isinstance(payload, dict) and payload.get("ok") is True and "data" in payload:
-        return payload["data"]
-    return payload
-
-
-def _check_opencli_errors(stdout: str, stderr: str, returncode: int) -> None:
-    combined = f"{stdout}\n{stderr}"
-    if returncode == 69 or "BROWSER_CONNECT" in combined or "Failed to start opencli daemon" in combined:
-        raise ConfigOrAuthError(
-            "opencli browser bridge is not connected.",
-            code="OPENCLI_BRIDGE_DISCONNECTED",
-            suggested_action="Open your desktop browser with the opencli extension active and retry.",
-        )
-    if returncode == 77 or "AUTH_REQUIRED" in combined:
-        raise ConfigOrAuthError(
-            "opencli reported AUTH_REQUIRED (login needed in browser).",
-            code="OPENCLI_AUTH_REQUIRED",
-            suggested_action="Sign in to the target site in your desktop browser and retry.",
-        )
-    if (
-        returncode == 66
-        or "EMPTY_RESULT" in combined
-        or "没有发现外挂或智能字幕" in combined
-        or "no data" in combined.lower()
-        or "no transcript available" in combined.lower()
-    ):
-        raise FallbackError(
-            "opencli returned EMPTY_RESULT (no data available for this endpoint).",
-            code="OPENCLI_EMPTY_RESULT",
-            suggested_action="Verify the URL/ID is accessible in your browser, or use `--download-on-miss` to fall back to ASR when subtitles are absent.",
-        )
-    if returncode != 0:
-        if "412" in combined:
-            raise FallbackError(
-                "Bilibili anti-bot HTTP 412 triggered; do not retry same path.",
-                code="BILIBILI_HTTP_412",
-                suggested_action="Open Bilibili in your desktop browser to refresh the session, or pass a local media/subtitle file instead.",
-            )
-        raise TransientError(
-            f"opencli exited with code {returncode}: {(stderr or stdout).strip()[:200]}",
-            code="OPENCLI_FAILED",
-            suggested_action="Run `ln_cli.py doctor` to inspect opencli and browser connection, then retry.",
-        )
-
-
-def _parse_duration_sec(val: Any) -> float | None:
-    if val is None or val == "":
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    s = str(val).strip()
-    m = re.match(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$", s)
-    if m and any(m.groups()):
-        h, mi, se = (int(x or 0) for x in m.groups())
-        return float(h * 3600 + mi * 60 + se)
-    parts = s.split(":")
-    if len(parts) in (2, 3) and all(p.isdigit() for p in parts):
-        nums = [int(p) for p in parts]
-        if len(nums) == 2:
-            return float(nums[0] * 60 + nums[1])
-        return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
-    return None
 
 
 class BilibiliAdapter(SourceAdapter):
@@ -138,24 +49,7 @@ class BilibiliAdapter(SourceAdapter):
         return m.group(1)
 
     def _run_opencli(self, args: list[str], *, timeout_sec: float = 120.0) -> str:
-        prefer_win = bool(self.config.get("sources", "opencli", "prefer_windows_in_wsl", default=True))
-        win_cwd = self.config.get("sources", "opencli", "windows_workdir")
-        retry_policy = RetryPolicy.from_dict(self.config.get("retry"))
-
-        def _invoke() -> str:
-            argv, cwd = resolve_opencli_invocation(
-                args, prefer_windows_in_wsl=prefer_win, windows_workdir=win_cwd
-            )
-            res = run_cmd(argv, cwd=cwd, timeout_sec=timeout_sec)
-            _check_opencli_errors(res.stdout, res.stderr, res.returncode)
-            return res.stdout
-
-        return run_with_retry(
-            _invoke,
-            policy=retry_policy,
-            operation=f"opencli {' '.join(args[:3])}",
-            logger=self.logger,
-        )
+        return run_opencli_command(self.config, args, timeout_sec=timeout_sec, logger=self.logger)
 
     def fetch_meta(self, ref: str) -> MediaMeta:
         bv = self.extract_source_id(ref)

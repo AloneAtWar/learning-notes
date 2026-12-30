@@ -41,6 +41,7 @@ OUTLINE_INLINE_LIMIT = 36000
 BODY_CALLOUT_DIGEST_LIMIT = 2800
 COMMENTS_DIGEST_LIMIT = 2800
 RELATED_DIGEST_LIMIT = 3600
+SHOWNOTES_INLINE_LIMIT = 3000
 LEGACY_ANALYSIS_BUCKETS = {
     "总体评价",
     "背景信息补充",
@@ -507,6 +508,19 @@ class PromptPacketBuilder:
             plans.append(handler(inline_text=inline_text))
         return plans
 
+    def _shownotes_block(self, *, heading: str = "### 节目 Shownotes / 简介参考（含时间轴、嘉宾与专名，仅作背景校对；正文仍以口播转录为准）") -> str:
+        raw = self.workspace.load_shownotes()
+        if not raw:
+            return ""
+        if len(raw) > SHOWNOTES_INLINE_LIMIT:
+            excerpt = raw[:SHOWNOTES_INLINE_LIMIT].rstrip()
+            return (
+                f"{heading}\n"
+                f"（完整文本见 `{self.workspace.shownotes_path}`，以下为前 {SHOWNOTES_INLINE_LIMIT} 字）\n"
+                f"```text\n{excerpt}\n...\n```"
+            )
+        return f"{heading}\n```text\n{raw}\n```"
+
     def _emit_shared_polish_context(
         self,
         *,
@@ -524,6 +538,9 @@ class PromptPacketBuilder:
             system_prompt=system_prompt,
             outline_text=outline_text,
         )
+        shownotes = self._shownotes_block()
+        if shownotes:
+            body = f"{body}\n\n---\n\n{shownotes}"
         rev = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
         mixins_str = ", ".join(self.mixins) if self.mixins else "none"
         outline_status = "active" if outline_text.strip() else "none"
@@ -659,9 +676,12 @@ class PromptPacketBuilder:
                 "可自行决定一次读完或分次读取，但务必看完全文直至末段后再写 `work/outline.md`。\n\n"
                 f"#### 开头预览（前 1500 字，仅用于定位，不能代替通读全文）\n```text\n{preview}\n```"
             )
+        shownotes_block = self._shownotes_block()
+        shownotes_section = f"{shownotes_block}\n\n" if shownotes_block else ""
         user_prompt = (
             f"标题：{meta.title}\n作者：{meta.author}\n总字数：{len(transcript_text)}\n片段总数：{len(doc.segments)}\n\n"
             f"{focus_block}"
+            f"{shownotes_section}"
             f"{transcript_block}"
         )
         pkt = self._emit_packet(
@@ -796,6 +816,10 @@ class PromptPacketBuilder:
                 next_head=next_head,
                 aux_en_excerpt=aux_excerpt,
             )
+            if not multi_chunk:
+                shownotes_block = self._shownotes_block()
+                if shownotes_block:
+                    user_prompt = f"{user_prompt}\n\n{shownotes_block}"
             for issue in warnings:
                 ids = [sid for sid in issue.get("segments", [])
                        if cm["start_seg_id"] <= sid <= cm["end_seg_id"]]
@@ -1039,11 +1063,13 @@ class PromptPacketBuilder:
             if outline_text
             else ""
         )
+        shownotes_block = self._shownotes_block()
+        shownotes_section = f"\n\n{shownotes_block}" if shownotes_block else ""
         excerpt, warnings = self._build_full_text_reference(doc, "front")
         user_prompt = (
             f"### 元信息 JSON\n```json\n{json.dumps(meta.to_dict(), ensure_ascii=False, indent=2)}\n```"
             f"{self._local_source_hint(meta)}{focus_block}"
-            f"{outline_block}\n\n"
+            f"{outline_block}{shownotes_section}\n\n"
             f"### 文字稿\n{excerpt}"
         )
         pkt = self._emit_packet(

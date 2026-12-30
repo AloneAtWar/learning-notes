@@ -10,11 +10,13 @@ from .baidu_netdisk import BaiduNetdiskAdapter
 from .base import SourceAdapter
 from .bilibili import BilibiliAdapter
 from .local_web import LocalFileAdapter, WebPageAdapter
+from .xiaoyuzhou import XiaoyuzhouAdapter
 from .youtube import YouTubeAdapter
 
 SOURCE_REGISTRY: PluginRegistry[SourceAdapter] = PluginRegistry("source")
 SOURCE_REGISTRY.register("bilibili", BilibiliAdapter, priority=10)
 SOURCE_REGISTRY.register("youtube", YouTubeAdapter, priority=20)
+SOURCE_REGISTRY.register("xiaoyuzhou", XiaoyuzhouAdapter, priority=25)
 SOURCE_REGISTRY.register("baidu-netdisk", BaiduNetdiskAdapter, priority=30)
 SOURCE_REGISTRY.register("local", LocalFileAdapter, priority=50)
 SOURCE_REGISTRY.register("web", WebPageAdapter, priority=90)
@@ -45,6 +47,7 @@ __all__ = [
     "SourceAdapter",
     "BilibiliAdapter",
     "YouTubeAdapter",
+    "XiaoyuzhouAdapter",
     "BaiduNetdiskAdapter",
     "LocalFileAdapter",
     "WebPageAdapter",

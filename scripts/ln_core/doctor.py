@@ -20,6 +20,10 @@ from .shell import is_wsl, run_cmd
 from .sinks import SINK_REGISTRY
 from .sources import SOURCE_REGISTRY
 from .sources.baidu_netdisk import BaiduNetdiskAdapter, BaiduNetdiskError
+from .sources.xiaoyuzhou import (
+    XIAOYUZHOU_PLUGIN_INSTALL_CMD,
+    XIAOYUZHOU_PLUGIN_NAME,
+)
 from .sources.youtube import (
     OPENCLI_INSTALL_CMD,
     YOUTUBE_PANEL_INSTALL_CMD,
@@ -103,9 +107,8 @@ def _probe_opencli(config: AppConfig) -> dict[str, Any]:
     }
 
 
-def _probe_opencli_plugin(plugin_name: str, opencli_info: dict[str, Any]) -> dict[str, Any]:
-    """Check whether an opencli plugin directory exists (fast filesystem probe)."""
-    plugin_dir: Path | None = None
+def _resolve_opencli_home(opencli_info: dict[str, Any]) -> Path:
+    """Resolve the active `.opencli` directory (accounting for WSL -> Windows bridge)."""
     if opencli_info.get("mode") == "wsl_windows_bridge" and shutil.which("cmd.exe"):
         try:
             res = run_cmd(["cmd.exe", "/d", "/s", "/c", "echo %USERPROFILE%"], timeout_sec=5.0)
@@ -114,12 +117,16 @@ def _probe_opencli_plugin(plugin_name: str, opencli_info: dict[str, Any]) -> dic
                 wp = run_cmd(["wslpath", "-u", win_home], timeout_sec=5.0)
                 wsl_home = next((ln.strip() for ln in wp.stdout.splitlines() if ln.strip()), "")
                 if wsl_home:
-                    plugin_dir = Path(wsl_home) / ".opencli" / "plugins" / plugin_name
+                    return Path(wsl_home) / ".opencli"
         except Exception:
-            plugin_dir = None
-    if plugin_dir is None:
-        home_str = os.environ.get("HOME") or os.environ.get("USERPROFILE") or str(Path.home())
-        plugin_dir = Path(home_str) / ".opencli" / "plugins" / plugin_name
+            pass
+    home_str = os.environ.get("HOME") or os.environ.get("USERPROFILE") or str(Path.home())
+    return Path(home_str) / ".opencli"
+
+
+def _probe_opencli_plugin(plugin_name: str, opencli_info: dict[str, Any]) -> dict[str, Any]:
+    """Check whether an opencli plugin directory exists (fast filesystem probe)."""
+    plugin_dir = _resolve_opencli_home(opencli_info) / "plugins" / plugin_name
     installed = plugin_dir.is_dir()
     return {
         "installed": installed,
@@ -192,6 +199,50 @@ def _probe_sources(
                     "details": {
                         "yt_dlp_available": bool(yt_dlp_path),
                         "youtube_panel_installed": bool(yt_panel["installed"]),
+                    },
+                    **({"issues": issues} if issues else {}),
+                }
+            )
+        elif name == "xiaoyuzhou":
+            opencli_avail = bool(opencli_info["available"])
+            opencli_home = _resolve_opencli_home(opencli_info)
+            xyz_plugin = (
+                _probe_opencli_plugin(XIAOYUZHOU_PLUGIN_NAME, opencli_info)
+                if opencli_avail
+                else {"installed": False, "path": None}
+            )
+            user_override_dir = opencli_home / "clis" / "xiaoyuzhou"
+            plugin_installed = bool(xyz_plugin["installed"]) or user_override_dir.is_dir()
+            cred_file = opencli_home / "xiaoyuzhou.json"
+            has_credentials = cred_file.is_file()
+            issues = []
+            if not opencli_avail:
+                issues.append(
+                    f"opencli not found in PATH; install via `{OPENCLI_INSTALL_CMD}` "
+                    f"and `{XIAOYUZHOU_PLUGIN_INSTALL_CMD}`"
+                )
+            elif not plugin_installed and not has_credentials:
+                issues.append(
+                    f"Recommended opencli plugin `{XIAOYUZHOU_PLUGIN_NAME}` is not installed "
+                    "(built-in `opencli xiaoyuzhou` requires local credentials); "
+                    f"install via `{XIAOYUZHOU_PLUGIN_INSTALL_CMD}` "
+                    "(and optionally run `opencli xiaoyuzhou login` for official AI transcripts)."
+                )
+            auth_source = (
+                f"credentials ({cred_file})"
+                if has_credentials
+                else (f"public-ssr ({XIAOYUZHOU_PLUGIN_NAME} plugin)" if plugin_installed else None)
+            )
+            results.append(
+                {
+                    "name": name,
+                    "available": opencli_avail and (plugin_installed or has_credentials),
+                    "resolved_path": xyz_plugin["path"] or opencli_info["resolved_path"],
+                    "auth_source": auth_source,
+                    "details": {
+                        "plugin_installed": plugin_installed,
+                        "credentials_present": has_credentials,
+                        "credentials_path": str(cred_file),
                     },
                     **({"issues": issues} if issues else {}),
                 }
