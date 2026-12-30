@@ -4,9 +4,11 @@ Supports:
 - Single episode URLs (`https://www.xiaoyuzhoufm.com/episode/<eid>`)
 - Short share links (`https://xyzfm.link/...`) and App share text containing a URL
 - Podcast pages (`https://www.xiaoyuzhoufm.com/podcast/<pid>`) with `--list-files` / `--find`
-- Optional official AI transcripts when `opencli xiaoyuzhou login` credentials exist,
-  falling back seamlessly to audio download + `asr-kit` when unauthenticated or absent
-- Public top-20 hot comments without login (or paginated comments when logged in)
+- Optional official AI transcripts via live browser cookies (sign in at
+  `xiaoyuzhoufm.com`; strictly in memory with no local token file), falling
+  back seamlessly to audio download + `asr-kit` when unauthenticated,
+  browser bridge is disconnected, or transcript is absent
+- Public top-20 hot comments without login
 """
 
 from __future__ import annotations
@@ -44,7 +46,7 @@ XIAOYUZHOU_PLUGIN_NAME = "xiaoyuzhou-web"
 XIAOYUZHOU_PLUGIN_INSTALL_CMD = "opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web"
 PLUGIN_INSTALL_HINT = (
     f"Install the public-first plugin via `{XIAOYUZHOU_PLUGIN_INSTALL_CMD}` "
-    "(and optionally run `opencli xiaoyuzhou login` for official AI transcripts and >20 comments)."
+    "(sign in at xiaoyuzhoufm.com in your browser for official AI transcripts; no local token file required)."
 )
 UTC8 = timezone(timedelta(hours=8))
 
@@ -293,11 +295,20 @@ class XiaoyuzhouAdapter(SourceAdapter):
                 ["xiaoyuzhou", "transcript", target, "--mode", "raw", "-f", "json"]
             )
         except ConfigOrAuthError as exc:
-            # Missing local credentials should not block public audio download + ASR fallback
+            # Missing browser session or disconnected bridge should never block public audio download + ASR fallback
+            if exc.code == "OPENCLI_BRIDGE_DISCONNECTED":
+                raise FallbackError(
+                    f"Xiaoyuzhou official transcript requires an active browser bridge ({exc}); falling back to audio download + ASR.",
+                    code="XIAOYUZHOU_TRANSCRIPT_BRIDGE_DISCONNECTED",
+                    suggested_action=(
+                        "Open your desktop browser signed in to xiaoyuzhoufm.com with the opencli extension active, "
+                        "or use `--download-on-miss` for ASR."
+                    ),
+                ) from exc
             raise FallbackError(
-                f"Xiaoyuzhou official transcript requires login ({exc}); falling back to audio download + ASR.",
+                f"Xiaoyuzhou official transcript requires browser login ({exc}); falling back to audio download + ASR.",
                 code="XIAOYUZHOU_TRANSCRIPT_AUTH_REQUIRED",
-                suggested_action="Run `opencli xiaoyuzhou login` to enable official AI transcripts, or use `--download-on-miss` for ASR.",
+                suggested_action="Sign in to xiaoyuzhoufm.com in your desktop browser to enable official AI transcripts, or use `--download-on-miss` for ASR.",
             ) from exc
         except TransientError as exc:
             raise FallbackError(

@@ -30,7 +30,7 @@ sources:
     cookies_from_browser: ""
   # 小宇宙播客适配器（依赖 OpenCLI 插件：opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web）
   xiaoyuzhou:
-    # 优先尝试小宇宙官方 AI 逐字稿（需执行一次 `opencli xiaoyuzhou login` 扫码授权）；无凭据或无逐字稿时自动回退下载音频走 ASR
+    # 优先尝试小宇宙官方 AI 逐字稿（直接复用浏览器已登录的 xiaoyuzhoufm.com Cookie，不落盘本地凭据）；未登录、未连浏览器或无逐字稿时自动回退下载音频走 ASR
     use_official_transcript: true
     download_timeout: 1800
     allow_trial: false

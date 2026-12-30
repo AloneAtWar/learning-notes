@@ -49,7 +49,7 @@ CLI 依次查找 `ASR_KIT_BIN`、`asr.executable`（可用 `LN_ASR_EXECUTABLE` �
 
 其他按需工具：
 - **Bilibili / YouTube / 小宇宙抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g @jackwener/opencli`）；YouTube 字幕强烈建议额外安装 [youtube-panel](https://github.com/AloneAtWar/opencli-plugins) 插件（`opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel`），以绕过官方 `/api/timedtext` 的 HTTP 429 限流与浏览器依赖；无字幕下载 YouTube 媒体时需 `yt-dlp`。
-- **小宇宙免登录抓取与官方逐字稿**：安装公共插件 [xiaoyuzhou-web](https://github.com/AloneAtWar/opencli-plugins)（`opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web`），免登录支持单集元信息、Shownotes、音频流式下载、前 20 条热评与播客选集；如需官方 AI 逐字稿或更多热评翻页，运行一次 `opencli xiaoyuzhou login` 扫码授权即可，未登录时 `--download-on-miss` 会自动下载音频并回退 `asr-kit` 转录。
+- **小宇宙免登录抓取与官方逐字稿**：安装公共插件 [xiaoyuzhou-web](https://github.com/AloneAtWar/opencli-plugins)（`opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web`），免登录、免浏览器支持单集元信息、Shownotes、音频流式下载、前 20 条热评与播客选集；如需官方 AI 逐字稿，只需在桌面浏览器中登录 `xiaoyuzhoufm.com`（插件仅在内存读取浏览器 Cookie，不落盘本地凭据文件），未登录或无逐字稿时 `--download-on-miss` 会自动下载音频并回退 `asr-kit` 转录。
 - **内嵌字幕与时长探测**：`ffmpeg` / `ffprobe`。
 - **百度网盘来源**：内置 OpenList 客户端，安装与只读挂载见 [references/openlist-setup.md](./references/openlist-setup.md)。
 

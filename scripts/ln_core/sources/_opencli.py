@@ -79,7 +79,7 @@ def check_opencli_errors(stdout: str, stderr: str, returncode: int) -> None:
         raise ConfigOrAuthError(
             "opencli reported AUTH_REQUIRED (login needed).",
             code="OPENCLI_AUTH_REQUIRED",
-            suggested_action="Sign in to the target site in your desktop browser (or via `opencli <site> login`) and retry.",
+            suggested_action="Sign in to the target site in your desktop browser and retry.",
         )
     if returncode == 78 or '"code":"CONFIG"' in combined or '"code": "CONFIG"' in combined:
         raise ConfigOrAuthError(
