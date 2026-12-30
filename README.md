@@ -48,7 +48,7 @@ asr-kit setup --yes
 CLI 依次查找 `ASR_KIT_BIN`、`asr.executable`（可用 `LN_ASR_EXECUTABLE` 覆盖）和 PATH 中的 `asr-kit`。收到 `data.asr_update_available` 提示时可先完成当前任务，再按需执行 `asr-kit update --yes`。设置 `LN_ASR_NO_UPDATE_CHECK=1` 可关闭更新检查。
 
 其他按需工具：
-- **Bilibili / YouTube 抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g opencli`）；无字幕下载 YouTube 媒体时需 `yt-dlp`。
+- **Bilibili / YouTube 抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g @jackwener/opencli`）；YouTube 字幕强烈建议额外安装 [youtube-panel](https://github.com/AloneAtWar/opencli-plugins) 插件（`opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel`），以绕过官方 `/api/timedtext` 的 HTTP 429 限流与浏览器依赖；无字幕下载 YouTube 媒体时需 `yt-dlp`。
 - **内嵌字幕与时长探测**：`ffmpeg` / `ffprobe`。
 - **百度网盘来源**：内置 OpenList 客户端，安装与只读挂载见 [references/openlist-setup.md](./references/openlist-setup.md)。
 

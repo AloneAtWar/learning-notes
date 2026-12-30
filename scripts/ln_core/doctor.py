@@ -20,6 +20,11 @@ from .shell import is_wsl, run_cmd
 from .sinks import SINK_REGISTRY
 from .sources import SOURCE_REGISTRY
 from .sources.baidu_netdisk import BaiduNetdiskAdapter, BaiduNetdiskError
+from .sources.youtube import (
+    OPENCLI_INSTALL_CMD,
+    YOUTUBE_PANEL_INSTALL_CMD,
+    YOUTUBE_PANEL_PLUGIN_NAME,
+)
 from .subtitles import SUBTITLE_REGISTRY
 
 
@@ -98,6 +103,30 @@ def _probe_opencli(config: AppConfig) -> dict[str, Any]:
     }
 
 
+def _probe_opencli_plugin(plugin_name: str, opencli_info: dict[str, Any]) -> dict[str, Any]:
+    """Check whether an opencli plugin directory exists (fast filesystem probe)."""
+    plugin_dir: Path | None = None
+    if opencli_info.get("mode") == "wsl_windows_bridge" and shutil.which("cmd.exe"):
+        try:
+            res = run_cmd(["cmd.exe", "/d", "/s", "/c", "echo %USERPROFILE%"], timeout_sec=5.0)
+            win_home = next((ln.strip() for ln in res.stdout.splitlines() if ln.strip()), "")
+            if win_home and "%" not in win_home and shutil.which("wslpath"):
+                wp = run_cmd(["wslpath", "-u", win_home], timeout_sec=5.0)
+                wsl_home = next((ln.strip() for ln in wp.stdout.splitlines() if ln.strip()), "")
+                if wsl_home:
+                    plugin_dir = Path(wsl_home) / ".opencli" / "plugins" / plugin_name
+        except Exception:
+            plugin_dir = None
+    if plugin_dir is None:
+        home_str = os.environ.get("HOME") or os.environ.get("USERPROFILE") or str(Path.home())
+        plugin_dir = Path(home_str) / ".opencli" / "plugins" / plugin_name
+    installed = plugin_dir.is_dir()
+    return {
+        "installed": installed,
+        "path": str(plugin_dir) if installed else None,
+    }
+
+
 def list_glossary_entries(config: AppConfig) -> list[dict[str, str]]:
     """List available glossaries with both CLI short name and filename."""
     entries: list[dict[str, str]] = []
@@ -130,14 +159,28 @@ def _probe_sources(
                     "available": avail,
                     "resolved_path": opencli_info["resolved_path"],
                     "auth_source": "browser-extension (opencli)" if avail else None,
-                    **({} if avail else {"issues": ["opencli not found in PATH; install via `npm i -g opencli`"]}),
+                    **({} if avail else {"issues": [f"opencli not found in PATH; install via `{OPENCLI_INSTALL_CMD}`"]}),
                 }
             )
         elif name == "youtube":
             avail = bool(opencli_info["available"])
+            yt_panel = (
+                _probe_opencli_plugin(YOUTUBE_PANEL_PLUGIN_NAME, opencli_info)
+                if avail
+                else {"installed": False, "path": None}
+            )
             issues: list[str] = []
             if not avail:
-                issues.append("opencli not found in PATH (required for meta & transcript)")
+                issues.append(
+                    f"opencli not found in PATH (required for meta & transcript); install via `{OPENCLI_INSTALL_CMD}` "
+                    f"and `{YOUTUBE_PANEL_INSTALL_CMD}`"
+                )
+            elif not yt_panel["installed"]:
+                issues.append(
+                    f"Recommended opencli plugin `{YOUTUBE_PANEL_PLUGIN_NAME}` is not installed "
+                    "(built-in `youtube transcript` often hits HTTP 429 or requires browser extension); "
+                    f"install via `{YOUTUBE_PANEL_INSTALL_CMD}`"
+                )
             if not yt_dlp_path:
                 issues.append("yt-dlp not found in PATH (needed only when downloading YouTube videos for ASR)")
             results.append(
@@ -146,7 +189,10 @@ def _probe_sources(
                     "available": avail,
                     "resolved_path": opencli_info["resolved_path"],
                     "auth_source": "browser-extension (opencli)" if avail else None,
-                    "details": {"yt_dlp_available": bool(yt_dlp_path)},
+                    "details": {
+                        "yt_dlp_available": bool(yt_dlp_path),
+                        "youtube_panel_installed": bool(yt_panel["installed"]),
+                    },
                     **({"issues": issues} if issues else {}),
                 }
             )
