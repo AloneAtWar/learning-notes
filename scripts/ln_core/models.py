@@ -14,7 +14,7 @@ from typing import Any
 @dataclass
 class MediaMeta:
     source_id: str
-    platform: str  # bilibili | youtube | baidu-netdisk | local | web | text
+    platform: str  # bilibili | youtube | xiaoyuzhou | baidu-netdisk | local | web | text
     title: str
     author: str = ""
     url: str = ""

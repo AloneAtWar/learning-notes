@@ -284,22 +284,32 @@ def _cmd_fetch(args: argparse.Namespace, config: AppConfig) -> int:
                     "结果已达默认上限 200 条（可能被截断），建议缩小目录路径或使用 `--find` 关键词过滤。"
                 )
         if files:
-            next_action = (
-                f'Confirm desired file(s) with the user, then fetch each chosen file individually: '
-                f'`ln_cli.py fetch "{adapter.name}:<file_path>" --download-on-miss`.'
-            )
+            sample_item = files[0] if isinstance(files[0], dict) else {}
+            if sample_item.get("url"):
+                next_action = (
+                    'Confirm desired item(s) with the user, then fetch each chosen URL individually: '
+                    '`ln_cli.py fetch "<item_url>" --download-on-miss`.'
+                )
+            else:
+                next_action = (
+                    f'Confirm desired file(s) with the user, then fetch each chosen file individually: '
+                    f'`ln_cli.py fetch "{adapter.name}:<file_path>" --download-on-miss`.'
+                )
         elif args.find:
             depth_hint = (
                 f" 当前最大递归深度 `max_depth={extra_list_info['max_depth']}`，如目标在更深层目录请加 `--max-depth <N>` 或先指定更具体子目录。"
                 if "max_depth" in extra_list_info
                 else ""
             )
-            next_action = (
-                f"No files matched `--find {args.find!r}`.{depth_hint} Try a broader keyword, search from root "
-                f"(`fetch \"{adapter.name}:/\" --list-files --find \"<keyword>\"`), or pass `--refresh`."
-            )
+            if adapter.name == "baidu-netdisk":
+                next_action = (
+                    f"No files matched `--find {args.find!r}`.{depth_hint} Try a broader keyword, search from root "
+                    f"(`fetch \"{adapter.name}:/\" --list-files --find \"<keyword>\"`), or pass `--refresh`."
+                )
+            else:
+                next_action = f"No items matched `--find {args.find!r}`. Try a broader keyword or list without `--find`."
         else:
-            next_action = "Directory contains no files (try `--refresh` to bypass cache or check a parent directory)."
+            next_action = "No items found (try `--refresh` to bypass cache or verify the source URL/path)."
         emit_cli_result(
             ok=True,
             command="fetch",
@@ -318,13 +328,14 @@ def _cmd_fetch(args: argparse.Namespace, config: AppConfig) -> int:
 
     # Probe metadata BEFORE creating a workspace directory so failed fetches never leave zombie workspaces
     meta = adapter.fetch_meta(args.ref)
+    resolved_source_id = meta.source_id or source_id
     ws = (
         Workspace(Path(args.workspace), log_level=str(config.get("logging", "level", default="info")))
         if args.workspace
         else Workspace.for_source(
             config.workspace_root(),
             adapter.name,
-            source_id,
+            resolved_source_id,
             log_level=str(config.get("logging", "level", default="info")),
         )
     )
@@ -340,6 +351,10 @@ def _cmd_fetch(args: argparse.Namespace, config: AppConfig) -> int:
         state.refresh()
         state.save()
     prior_transcript = file_hash(ws.transcript_path)
+    shownotes_text = str(meta.extra.pop("_shownotes_text", "") or "").strip()
+    shownotes_path: Path | None = None
+    if shownotes_text:
+        shownotes_path = ws.save_shownotes(shownotes_text)
     ws.save_meta(meta)
 
     def _backfill_duration_from_media(paths: list[Path]) -> None:
@@ -451,16 +466,19 @@ def _cmd_fetch(args: argparse.Namespace, config: AppConfig) -> int:
         data={
             "workspace": str(ws.root),
             "platform": adapter.name,
-            "source_id": source_id,
+            "source_id": resolved_source_id,
             "title": meta.title,
             "author": meta.author,
             "duration_sec": meta.duration_sec,
+            "publish_date": meta.publish_date,
+            "series": meta.series,
             "subtitle_acquired": sub_outcome.doc is not None,
             "subtitle_provider": sub_outcome.provider,
             "subtitle_gate": sub_outcome.gate.to_dict() if sub_outcome.gate else None,
             "text_chars": text_chars,
             "recommended_flow": recommended_flow,
             "aux_en_sub_path": str(sub_outcome.aux_en_sub_path) if sub_outcome.aux_en_sub_path else None,
+            **({"shownotes_path": str(shownotes_path)} if shownotes_path else {}),
             "needs_asr": sub_outcome.needs_asr,
             "media_files": [str(p) for p in media_paths],
             "comments_count": comments_count,
@@ -484,7 +502,7 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
             candidates = sorted(
                 p
                 for p in (ws.root / "media").rglob("*")
-                if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".wav", ".flac"}
+                if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".aac", ".wav", ".flac", ".ogg", ".opus"}
             )
             if candidates:
                 media_path = candidates[0]
@@ -1033,7 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("workspace", nargs="?", default=None, help="Specific workspace path or ID (omit to list all)")
 
     p_fetch = sub.add_parser("fetch", help="Fetch metadata, subtitles (+language gate), optional comments/media")
-    p_fetch.add_argument("ref", help="Video URL, BV id, baidu-netdisk:/path, local file path, or web URL")
+    p_fetch.add_argument("ref", help="Video/podcast URL (Bilibili/YouTube/Xiaoyuzhou), BV id, baidu-netdisk:/path, local file path, or web URL")
     p_fetch.add_argument("--source", default=None, help="Explicit source adapter name")
     p_fetch.add_argument("--workspace", default=None, help="Explicit workspace directory")
     p_fetch.add_argument("--lang", default=None, help="Expected subtitle language (default from config)")

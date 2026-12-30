@@ -179,6 +179,10 @@ class Workspace:
         return self.root / "meta" / "comments.json"
 
     @property
+    def shownotes_path(self) -> Path:
+        return self.root / "meta" / "shownotes.md"
+
+    @property
     def transcript_path(self) -> Path:
         return self.root / "subtitles" / "transcript.canonical.json"
 
@@ -252,3 +256,21 @@ class Workspace:
             return []
         raw = workspace_json(self.comments_path, list, repair="Restore comments.json or fetch again with --comments.")
         return [CommentItem.from_dict(item) for item in raw]
+
+    def save_shownotes(self, text: str) -> Path:
+        self.ensure_layout()
+        cleaned = text.strip()
+        self.shownotes_path.write_text(cleaned + ("\n" if cleaned else ""), encoding="utf-8")
+        self.record_stage(
+            "shownotes",
+            "done",
+            artifact_path=self.shownotes_path,
+            artifact_key="shownotes",
+            details={"chars": len(cleaned)},
+        )
+        return self.shownotes_path
+
+    def load_shownotes(self) -> str:
+        if not self.shownotes_path.is_file():
+            return ""
+        return self.shownotes_path.read_text(encoding="utf-8-sig", errors="replace").strip()

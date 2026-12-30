@@ -12,7 +12,7 @@ version: 1.0.0
 
 ## 选择起点
 
-- 新材料执行 `fetch "<来源>" --download-on-miss`。需要评论时加 `--comments`。百度网盘目录先用 `fetch "<目录>" --list-files` 或 `--find "<关键词>"` 确定范围，逐个处理。
+- 新材料执行 `fetch "<来源>" --download-on-miss`。需要评论时加 `--comments`。百度网盘目录或小宇宙播客主页先用 `fetch "<目录或播客页>" --list-files` 或 `--find "<关键词>"` 确定范围，逐个处理。
 - 仅在 `data.needs_asr` 为真时执行 `transcribe "W"`，由 `asr-kit` 转录。用户要求本地处理时指定 `--engine funasr` 或 `--engine faster-whisper`。语言不符或转录不完整时先核查来源。
 - 若 `doctor` 或 `transcribe` 返回 `data.asr_update_available`，先完成当前任务，再告知用户当前版本和新版本，询问是否执行 `asr-kit update --yes`。
 - 多篇材料分别建工作区，用 `status` 汇总。续做用 `status "W"` 核对来源和 `data.progress`，按 `next_action` 继续。旧工作区出现 `legacy_review` 时先核对存量稿件。单篇检查可直接用 `audit "<文件.md>"`。

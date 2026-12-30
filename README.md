@@ -8,7 +8,7 @@
 
 - **渐进式披露（Progressive Disclosure）**：入口 [SKILL.md](./SKILL.md) 仅 ~40 行；每次 `prepare` 按当前阶段和待办批次生成精简 Prompt Packet，避免一次性预读全部模板与 Schema。
 - **插件化五层内核（`scripts/ln_core/`）**：
-  - **Sources（来源层）**：Bilibili、YouTube、百度网盘（内置零依赖 OpenList WebDAV/REST 客户端）、本地音视频/字幕/文本、网页。
+  - **Sources（来源层）**：Bilibili、YouTube、小宇宙播客（基于 OpenCLI `xiaoyuzhou-web` 插件）、百度网盘（内置零依赖 OpenList WebDAV/REST 客户端）、本地音视频/字幕/文本、网页。
   - **Subtitles（字幕层）**：旁挂字幕 → 平台字幕 → 内嵌字幕责任链 + 语言与时长覆盖率门禁（自动拦截截断或错语字幕并回退 ASR）。
   - **ASR（语音转录层）** 委托独立的 [asr-kit](https://github.com/AloneAtWar/asr-kit) CLI 选择模型、调度 GPU 和处理回退。learning-notes 检查转录语言和时长覆盖率，未通过时保留原稿并另存待复核的转录。
   - **Content Pipeline（写作与审计层）**：自由大纲、按纯文本预算分块、`--pending` 断点分批润色、标题方案保序合并（`heading-plan` + `merge`）、四区确定性拼装（导读 / 正文 / 评论原样渲染 / 独立深度分析）、原文覆盖率与分页审计。
@@ -48,7 +48,8 @@ asr-kit setup --yes
 CLI 依次查找 `ASR_KIT_BIN`、`asr.executable`（可用 `LN_ASR_EXECUTABLE` 覆盖）和 PATH 中的 `asr-kit`。收到 `data.asr_update_available` 提示时可先完成当前任务，再按需执行 `asr-kit update --yes`。设置 `LN_ASR_NO_UPDATE_CHECK=1` 可关闭更新检查。
 
 其他按需工具：
-- **Bilibili / YouTube 抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g @jackwener/opencli`）；YouTube 字幕强烈建议额外安装 [youtube-panel](https://github.com/AloneAtWar/opencli-plugins) 插件（`opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel`），以绕过官方 `/api/timedtext` 的 HTTP 429 限流与浏览器依赖；无字幕下载 YouTube 媒体时需 `yt-dlp`。
+- **Bilibili / YouTube / 小宇宙抓取**：安装 [opencli](https://github.com/jackwener/opencli)（`npm i -g @jackwener/opencli`）；YouTube 字幕强烈建议额外安装 [youtube-panel](https://github.com/AloneAtWar/opencli-plugins) 插件（`opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel`），以绕过官方 `/api/timedtext` 的 HTTP 429 限流与浏览器依赖；无字幕下载 YouTube 媒体时需 `yt-dlp`。
+- **小宇宙免登录抓取与官方逐字稿**：安装公共插件 [xiaoyuzhou-web](https://github.com/AloneAtWar/opencli-plugins)（`opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web`），免登录支持单集元信息、Shownotes、音频流式下载、前 20 条热评与播客选集；如需官方 AI 逐字稿或更多热评翻页，运行一次 `opencli xiaoyuzhou login` 扫码授权即可，未登录时 `--download-on-miss` 会自动下载音频并回退 `asr-kit` 转录。
 - **内嵌字幕与时长探测**：`ffmpeg` / `ffprobe`。
 - **百度网盘来源**：内置 OpenList 客户端，安装与只读挂载见 [references/openlist-setup.md](./references/openlist-setup.md)。
 

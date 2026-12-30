@@ -79,6 +79,9 @@ def parse_opencli_bilibili_json(
                 break
     segments: list[TranscriptSegment] = []
     for idx, item in enumerate(items, 1):
+        for key in ("language", "lan", "lang", "track_type", "ai_type", "vendor"):
+            if item.get(key) not in (None, "") and track_meta.get(key) in (None, ""):
+                track_meta[key] = item[key]
         text = ""
         for k in TEXT_KEYS:
             if isinstance(item.get(k), str) and item[k].strip():
@@ -86,12 +89,31 @@ def parse_opencli_bilibili_json(
                 break
         if not text:
             continue
-        start = parse_timestamp_sec(item.get("from", item.get("start", item.get("start_sec", 0))))
-        end = parse_timestamp_sec(item.get("to", item.get("end", item.get("end_sec", start))))
-        segments.append(TranscriptSegment(id=idx, start_sec=start, end_sec=end, text=text))
+        if "startMs" in item and item.get("startMs") not in (None, ""):
+            start = round(float(item["startMs"]) / 1000.0, 3)
+        else:
+            start = parse_timestamp_sec(item.get("from", item.get("start", item.get("start_sec", 0))))
+        if "endMs" in item and item.get("endMs") not in (None, ""):
+            end = round(float(item["endMs"]) / 1000.0, 3)
+        else:
+            end = parse_timestamp_sec(item.get("to", item.get("end", item.get("end_sec", start))))
+        raw_speaker = item.get("speaker")
+        speaker = str(raw_speaker).strip() if isinstance(raw_speaker, str) and raw_speaker.strip() else None
+        segments.append(TranscriptSegment(id=idx, start_sec=start, end_sec=end, text=text, speaker=speaker))
 
-    lang_hint = str(track_meta.get("lan") or track_meta.get("lang") or language)
-    is_ai = "ai" in lang_hint.lower() or bool(track_meta.get("ai_type"))
+    # Backfill end_sec for startMs-only tracks (e.g. raw Xiaoyuzhou transcript arrays)
+    if segments and all(s.end_sec == s.start_sec for s in segments) and any(s.start_sec > 0 for s in segments):
+        for i in range(len(segments) - 1):
+            if segments[i + 1].start_sec >= segments[i].start_sec:
+                segments[i].end_sec = segments[i + 1].start_sec
+
+    lang_hint = str(track_meta.get("lan") or track_meta.get("lang") or track_meta.get("language") or language).strip()
+    ai_type = str(track_meta.get("ai_type") or "").strip().lower()
+    is_ai = (
+        str(track_meta.get("track_type") or "").strip().lower() == "ai"
+        or "ai" in re.split(r"[-_]", lang_hint.lower())
+        or ai_type not in ("", "0", "false", "none")
+    )
     return TranscriptDoc(
         language=lang_hint,
         origin="ai_sub" if is_ai else "human_sub",

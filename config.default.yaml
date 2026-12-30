@@ -28,6 +28,13 @@ sources:
     # 可选：YouTube 无字幕需 yt-dlp 下载走 ASR 时，如遇 bot 校验可配置 Netscape cookies 文件或浏览器名
     cookies_file: ""
     cookies_from_browser: ""
+  # 小宇宙播客适配器（依赖 OpenCLI 插件：opencli plugin install github:AloneAtWar/opencli-plugins/xiaoyuzhou-web）
+  xiaoyuzhou:
+    # 优先尝试小宇宙官方 AI 逐字稿（需执行一次 `opencli xiaoyuzhou login` 扫码授权）；无凭据或无逐字稿时自动回退下载音频走 ASR
+    use_official_transcript: true
+    download_timeout: 1800
+    allow_trial: false
+    list_limit: 20
   # 百度网盘适配器（内置 OpenList WebDAV + REST API 客户端，配置指南见 references/openlist-setup.md）
   # 密码 OPENLIST_PASS 统一从 ~/.openlist.env、~/.config/learning-notes/.env 或环境变量读取，不要写入仓库配置
   baidu_netdisk:

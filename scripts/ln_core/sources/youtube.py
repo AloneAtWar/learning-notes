@@ -11,16 +11,15 @@ from urllib.parse import parse_qs, urlparse
 
 from ..errors import ConfigOrAuthError, FallbackError, TransientError
 from ..models import CommentItem, MediaMeta, TranscriptDoc
-from ..retry import RetryPolicy, run_with_retry
-from ..shell import resolve_opencli_invocation, run_cmd
+from ..shell import run_cmd
 from ..subtitles.parsers import parse_auto_subtitle, parse_opencli_bilibili_json
-from .base import SourceAdapter
-from .bilibili import (
-    _check_opencli_errors,
-    _extract_json_payload,
-    _parse_duration_sec,
-    _unwrap_opencli_envelope,
+from ._opencli import (
+    extract_json_payload as _extract_json_payload,
+    parse_duration_sec as _parse_duration_sec,
+    run_opencli_command,
+    unwrap_opencli_envelope as _unwrap_opencli_envelope,
 )
+from .base import SourceAdapter
 
 YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T")
@@ -104,24 +103,7 @@ class YouTubeAdapter(SourceAdapter):
         )
 
     def _run_opencli(self, args: list[str], *, timeout_sec: float = 120.0) -> str:
-        prefer_win = bool(self.config.get("sources", "opencli", "prefer_windows_in_wsl", default=True))
-        win_cwd = self.config.get("sources", "opencli", "windows_workdir")
-        retry_policy = RetryPolicy.from_dict(self.config.get("retry"))
-
-        def _invoke() -> str:
-            argv, cwd = resolve_opencli_invocation(
-                args, prefer_windows_in_wsl=prefer_win, windows_workdir=win_cwd
-            )
-            res = run_cmd(argv, cwd=cwd, timeout_sec=timeout_sec)
-            _check_opencli_errors(res.stdout, res.stderr, res.returncode)
-            return res.stdout
-
-        return run_with_retry(
-            _invoke,
-            policy=retry_policy,
-            operation=f"opencli {' '.join(args[:3])}",
-            logger=self.logger,
-        )
+        return run_opencli_command(self.config, args, timeout_sec=timeout_sec, logger=self.logger)
 
     def fetch_meta(self, ref: str) -> MediaMeta:
         vid = self.extract_source_id(ref)
