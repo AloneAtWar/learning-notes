@@ -72,7 +72,8 @@ asr:
 
 content:
   default_profile: full-polish
-  chunk_max_chars: 3200
+  long_form_min_chars: 3200  # 超过该口播字数进入长文流程（先通读并写大纲）
+  chunk_max_chars: 9600  # 单个 polish 分块的口播纯文本字数预算
   batch_size: 3  # prepare --pending 每批最多返回的正文包数
   min_tail_chars: 200
   comments_max_items: 20

@@ -55,13 +55,17 @@ class SinksAndCLITests(unittest.TestCase):
                 "先介绍如何练习，再讨论例外。\n" + '```json\n'
                 '[{"start_seg_id":1,"end_seg_id":40},{"start_seg_id":42,"end_seg_id":120}]\n'
                 + '```', encoding="utf-8")
-            result = self._cli("chunk", ws.root)
+            result = self._cli("chunk", ws.root, "--max-chars", "3200")
             self.assertEqual(result["warnings"][0]["segments"], [41])
             self.assertEqual(result["warnings"][0]["source"], "outline")
             self.assertEqual(sum(c["segment_count"] for c in result["data"]["chunks"]), 120)
             prep = self._cli("prepare", ws.root, "--stages", "polish", "--focus", "例外与限制")
             self.assertEqual(prep["warnings"], result["warnings"])
-            packets = prep["data"]["stages"][0]["packets"]
+            stage_info = prep["data"]["stages"][0]
+            shared_text = Path(stage_info["shared_prompt_path"]).read_text(encoding="utf-8")
+            self.assertIn("先介绍如何练习，再讨论例外。", shared_text)
+            self.assertNotIn("start_seg_id", shared_text)
+            packets = stage_info["packets"]
             body = []
             for index, packet in enumerate(packets, 1):
                 src = work / "chunks" / f"source-{index:02d}.txt"
@@ -69,7 +73,8 @@ class SinksAndCLITests(unittest.TestCase):
                 text = "\n\n".join(s.text for s in source)
                 prompt = Path(packet["prompt_path"]).read_text(encoding="utf-8")
                 self.assertEqual("UNCOVERED_SEGMENTS" in prompt, "第41段" in text)
-                self.assertIn("先介绍如何练习，再讨论例外。", prompt)
+                self.assertIn(stage_info["shared_prompt_path"], prompt)
+                self.assertNotIn("先介绍如何练习，再讨论例外。", prompt)
                 self.assertNotIn("start_seg_id", prompt)
                 Path(packet["target_path"]).write_text(text, encoding="utf-8")
                 body.append(text)
@@ -118,7 +123,7 @@ class SinksAndCLITests(unittest.TestCase):
             ws = Workspace.for_source(Path(td), "local", "hints")
             ws.save_meta(MediaMeta("hints", "local", "自由大纲"))
             ws.save_transcript(TranscriptDoc("zh", "asr", "mock", [
-                TranscriptSegment(i, i, i + 1, f"第{i}段。" * 100) for i in range(1, 10)
+                TranscriptSegment(i, i, i + 1, f"第{i}段。" * 300) for i in range(1, 10)
             ]))
             path = ws.root / "work" / "outline.md"
             path.write_text("如何复习\n" + "```json\n[bad json]\n```", encoding="utf-8")
@@ -137,8 +142,15 @@ class SinksAndCLITests(unittest.TestCase):
             for stages in ("polish", "headings,front", "back"):
                 plans = self._cli("prepare", ws.root, "--stages", stages, "--inline")["data"]["stages"]
                 for plan in plans:
+                    if plan["stage"] == "polish":
+                        self.assertIn(outline, plan["shared_prompt_text"])
+                        self.assertNotIn("如何复习", plan["shared_prompt_text"])
                     for packet in plan["packets"]:
-                        self.assertIn(outline, packet["prompt_text"])
+                        if plan["stage"] == "polish":
+                            self.assertIn(plan["shared_prompt_path"], packet["prompt_text"])
+                            self.assertNotIn(outline, packet["prompt_text"])
+                        else:
+                            self.assertIn(outline, packet["prompt_text"])
                         self.assertNotIn("如何复习", packet["prompt_text"])
                         Path(packet["target_path"]).write_text("测试正文。", encoding="utf-8")
 
@@ -701,7 +713,7 @@ class SinksAndCLITests(unittest.TestCase):
                     "zh",
                     "asr",
                     "mock",
-                    [TranscriptSegment(i, float(i), float(i + 1), f"第{i}段详细论证内容。" * 45) for i in range(1, 15)],
+                    [TranscriptSegment(i, float(i), float(i + 1), f"第{i}段详细论证内容。" * 45) for i in range(1, 25)],
                 )
             )
 

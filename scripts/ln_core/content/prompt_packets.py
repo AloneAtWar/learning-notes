@@ -7,6 +7,7 @@ deterministic inputs/prompts and later validate/assemble/publish the Agent's out
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -326,10 +327,13 @@ class PromptPacket:
     prompt_path: str
     target_path: str
     expected_format: str = "markdown"  # markdown | json
+    shared_prompt_path: str | None = None
     prompt_text: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if d["shared_prompt_path"] is None:
+            del d["shared_prompt_path"]
         if d["prompt_text"] is None:
             del d["prompt_text"]
         return d
@@ -342,6 +346,9 @@ class StagePromptPlan:
     warnings: list[str | dict[str, Any]] = field(default_factory=list)
     body_raw_path: str | None = None
     indexed_transcript_path: str | None = None
+    shared_prompt_path: str | None = None
+    shared_prompt_rev: str | None = None
+    shared_prompt_text: str | None = None
     needs_headings: bool = False
     progress: dict | None = None
 
@@ -357,6 +364,12 @@ class StagePromptPlan:
             d["body_raw_path"] = self.body_raw_path
         if self.indexed_transcript_path:
             d["indexed_transcript_path"] = self.indexed_transcript_path
+        if self.shared_prompt_path:
+            d["shared_prompt_path"] = self.shared_prompt_path
+        if self.shared_prompt_rev:
+            d["shared_prompt_rev"] = self.shared_prompt_rev
+        if self.shared_prompt_text is not None:
+            d["shared_prompt_text"] = self.shared_prompt_text
         if self.warnings:
             d["warnings"] = self.warnings
         return d
@@ -465,8 +478,8 @@ class PromptPacketBuilder:
             chunk_details = self.workspace.read_manifest().get("stages", {}).get("chunk", {}).get("details", {})
             outline_opted_out = allow_missing_outline or chunk_details.get("outline_mode") == "off"
             _, doc = self._require_meta_and_transcript()
-            max_chars = int(self.config.get("content", "chunk_max_chars", default=3200))
-            if self._estimate_transcript_chars(doc) > max_chars and not outline_opted_out:
+            threshold = self.config.long_form_threshold()
+            if self._estimate_transcript_chars(doc) > threshold and not outline_opted_out:
                 raise ConfigOrAuthError(
                     "长文写作需要先通读原文并写出语义大纲。可以只用自然语言，无需填写片段区间。",
                     code="OUTLINE_BEFORE_POLISH_REQUIRED",
@@ -494,6 +507,45 @@ class PromptPacketBuilder:
             plans.append(handler(inline_text=inline_text))
         return plans
 
+    def _emit_shared_polish_context(
+        self,
+        *,
+        meta: MediaMeta,
+        chunk_total: int,
+        system_prompt: str,
+        outline_text: str,
+    ) -> tuple[Path, str, str]:
+        prompts_dir = self.workspace.root / "work" / "prompts"
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+        shared_path = prompts_dir / "polish.shared.md"
+        body = self.composer.build_polish_shared_context(
+            meta=meta,
+            chunk_total=chunk_total,
+            system_prompt=system_prompt,
+            outline_text=outline_text,
+        )
+        rev = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+        mixins_str = ", ".join(self.mixins) if self.mixins else "none"
+        outline_status = "active" if outline_text.strip() else "none"
+        shared_md = (
+            f"# Shared Context: polish\n\n"
+            f"- **Stage**: `polish`\n"
+            f"- **Profile**: `{self.profile_name}`\n"
+            f"- **Mixins**: `{mixins_str}`\n"
+            f"- **Outline**: `{outline_status}`\n"
+            f"- **Revision**: `{rev}`\n\n"
+            f"---\n\n"
+            f"{body}\n"
+        )
+        shared_path.write_text(shared_md, encoding="utf-8")
+        self.workspace.logger.info(
+            "prepare",
+            "Prepared shared polish context",
+            shared_prompt_path=str(shared_path),
+            revision=rev,
+        )
+        return shared_path, rev, shared_md
+
     def _emit_packet(
         self,
         *,
@@ -504,23 +556,47 @@ class PromptPacketBuilder:
         target_path: Path,
         expected_format: str = "markdown",
         inline_text: bool = False,
+        shared_prompt_path: Path | None = None,
+        shared_rev: str | None = None,
+        has_outline: bool = False,
     ) -> PromptPacket:
         prompts_dir = self.workspace.root / "work" / "prompts"
         prompts_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = prompts_dir / f"{task_id}.prompt.md"
-        packet_md = (
-            f"# Task: {task_id}\n\n"
-            f"- **Stage**: `{stage}`\n"
-            f"- **Profile**: `{self.profile_name}`\n"
-            f"- **Target Output File**: `{target_path}`\n"
-            f"- **Expected Format**: `{expected_format}`\n\n"
-            f"---\n\n"
-            f"## Rules & Style Instructions\n\n"
-            f"{system_prompt.strip()}\n\n"
-            f"---\n\n"
-            f"## Source Input\n\n"
-            f"{user_prompt.strip()}\n"
-        )
+        if shared_prompt_path is not None:
+            scope_note = (
+                "共用写作规则、模式、词表与当前有效大纲"
+                if has_outline
+                else "共用写作规则、模式与词表（当前未启用大纲）"
+            )
+            rev_badge = f" (`rev: {shared_rev}`)" if shared_rev else ""
+            packet_md = (
+                f"# Task: {task_id}\n\n"
+                f"- **Stage**: `{stage}`\n"
+                f"- **Profile**: `{self.profile_name}`\n"
+                f"- **Shared Context**: `{shared_prompt_path}`{rev_badge}\n"
+                f"- **Target Output File**: `{target_path}`\n"
+                f"- **Expected Format**: `{expected_format}`\n\n"
+                f"> {scope_note}见上方 `Shared Context`。同一会话连续写作且 `rev` 未变时可复用已读材料；"
+                f"换会话或 `rev` 变化时须先读取该文件。本块只向目标文件写入无标题正文。\n\n"
+                f"---\n\n"
+                f"## Source Input\n\n"
+                f"{user_prompt.strip()}\n"
+            )
+        else:
+            packet_md = (
+                f"# Task: {task_id}\n\n"
+                f"- **Stage**: `{stage}`\n"
+                f"- **Profile**: `{self.profile_name}`\n"
+                f"- **Target Output File**: `{target_path}`\n"
+                f"- **Expected Format**: `{expected_format}`\n\n"
+                f"---\n\n"
+                f"## Rules & Style Instructions\n\n"
+                f"{system_prompt.strip()}\n\n"
+                f"---\n\n"
+                f"## Source Input\n\n"
+                f"{user_prompt.strip()}\n"
+            )
         prompt_path.write_text(packet_md, encoding="utf-8")
         self.workspace.logger.info(
             "prepare",
@@ -534,6 +610,7 @@ class PromptPacketBuilder:
             prompt_path=str(prompt_path),
             target_path=str(target_path),
             expected_format=expected_format,
+            shared_prompt_path=str(shared_prompt_path) if shared_prompt_path is not None else None,
             prompt_text=packet_md if inline_text else None,
         )
 
@@ -559,7 +636,12 @@ class PromptPacketBuilder:
         outline_warnings: list[str | dict[str, Any]] = []
         indexed_path_str: str | None = None
         if len(transcript_text) <= OUTLINE_INLINE_LIMIT:
-            transcript_block = f"### 完整索引转录\n```text\n{transcript_text}\n```"
+            transcript_block = (
+                "### 完整索引转录\n"
+                f"以下为完整带编号原文（共 {len(transcript_text)} 字，{len(doc.segments)} 段）。"
+                "请完整通读至末段后再规划 `work/outline.md`。\n"
+                f"```text\n{transcript_text}\n```"
+            )
         else:
             indexed_path = self.workspace.root / "work" / "transcript.indexed.txt"
             indexed_path.parent.mkdir(parents=True, exist_ok=True)
@@ -568,16 +650,17 @@ class PromptPacketBuilder:
             preview = transcript_text[:1500].strip()
             outline_warnings.append(
                 f"outline 阶段索引转录共 {len(transcript_text)} 字（> {OUTLINE_INLINE_LIMIT} 字），未全文内联；"
-                f"已导出至 `{indexed_path}`，请分段通读全片后再写 `work/outline.md`。"
+                f"已导出至 `{indexed_path}`（共 {len(doc.segments)} 段），可一次读完或分次读取，"
+                "务必看完全文后再写 `work/outline.md`。"
             )
             transcript_block = (
-                f"### 完整索引转录过大（{len(transcript_text)} 字 > {OUTLINE_INLINE_LIMIT} 字，未全文内联）\n"
-                f"完整带编号转录已写入 `{indexed_path}`（共 {len(doc.segments)} 段）。"
-                "请分段通读该文件全部内容后再规划 `work/outline.md`。\n\n"
-                f"#### 开头预览（前 1500 字）\n```text\n{preview}\n```"
+                f"### 完整索引转录未全文内联（共 {len(transcript_text)} 字 > {OUTLINE_INLINE_LIMIT} 字）\n"
+                f"完整带编号原文已写入 `{indexed_path}`（共 {len(transcript_text)} 字，{len(doc.segments)} 段）。"
+                "可自行决定一次读完或分次读取，但务必看完全文直至末段后再写 `work/outline.md`。\n\n"
+                f"#### 开头预览（前 1500 字，仅用于定位，不能代替通读全文）\n```text\n{preview}\n```"
             )
         user_prompt = (
-            f"标题：{meta.title}\n作者：{meta.author}\n片段总数：{len(doc.segments)}\n\n"
+            f"标题：{meta.title}\n作者：{meta.author}\n总字数：{len(transcript_text)}\n片段总数：{len(doc.segments)}\n\n"
             f"{focus_block}"
             f"{transcript_block}"
         )
@@ -604,7 +687,7 @@ class PromptPacketBuilder:
         polished_dir.mkdir(parents=True, exist_ok=True)
         manifest_file = chunks_dir / "chunks_manifest.json"
         details = self.workspace.read_manifest()["stages"].get("chunk", {}).get("details", {})
-        max_chars = int(self.config.get("content", "chunk_max_chars", default=3200))
+        max_chars = self.config.chunk_max_chars()
         min_tail = int(self.config.get("content", "min_tail_chars", default=200))
         overrides = details.get("overrides", {})
         budget = overrides.get("max_chars", max_chars)
@@ -637,8 +720,7 @@ class PromptPacketBuilder:
                                     suggested_action=f'Check the transcript, then run ln_cli.py chunk "{self.workspace.root}".')
         warnings = list(details.get("warnings", []))
         outline_text = self._outline_text()
-        multi_chunk = (len(chunk_metas) > 1 or "long-form-batching" in self.mixins
-                       or self._estimate_transcript_chars(doc) > max_chars)
+        multi_chunk = len(chunk_metas) > 1 or "long-form-batching" in self.mixins
         sys_prompt = self._instructions("polish" if multi_chunk else "polish_single")
 
         # Optional English auxiliary subtitle excerpt for disambiguation
@@ -661,6 +743,19 @@ class PromptPacketBuilder:
                         has_more=len(batch) < len(indices))
         packets: list[PromptPacket] = []
         total = len(chunk_metas)
+        shared_path: Path | None = None
+        shared_rev: str | None = None
+        shared_md: str | None = None
+        if multi_chunk:
+            shared_path, shared_rev, shared_md = self._emit_shared_polish_context(
+                meta=meta,
+                chunk_total=total,
+                system_prompt=sys_prompt,
+                outline_text=outline_text,
+            )
+        else:
+            (work_dir / "prompts" / "polish.shared.md").unlink(missing_ok=True)
+
         for i in batch:
             cm = chunk_metas[i]
             idx = int(cm["index"])
@@ -696,7 +791,7 @@ class PromptPacketBuilder:
                 chunk_index=idx,
                 chunk_total=total,
                 chunk_text=src_text,
-                outline_text=outline_text,
+                outline_text="" if multi_chunk else outline_text,
                 prev_tail=prev_tail,
                 next_head=next_head,
                 aux_en_excerpt=aux_excerpt,
@@ -711,14 +806,25 @@ class PromptPacketBuilder:
                 self._emit_packet(
                     task_id=f"polish-{idx:02d}",
                     stage="polish",
-                    system_prompt=sys_prompt,
+                    system_prompt="" if multi_chunk else sys_prompt,
                     user_prompt=user_prompt,
                     target_path=polished_dir / f"polished-{idx:02d}.md",
                     inline_text=inline_text,
+                    shared_prompt_path=shared_path,
+                    shared_rev=shared_rev,
+                    has_outline=bool(outline_text.strip()),
                 )
             )
-        return StagePromptPlan(stage="polish", packets=packets, warnings=warnings,
-                               needs_headings=multi_chunk, progress=progress)
+        return StagePromptPlan(
+            stage="polish",
+            packets=packets,
+            warnings=warnings,
+            shared_prompt_path=str(shared_path) if (shared_path and packets) else None,
+            shared_prompt_rev=shared_rev if (shared_rev and packets) else None,
+            shared_prompt_text=shared_md if (inline_text and shared_md is not None and packets) else None,
+            needs_headings=multi_chunk,
+            progress=progress,
+        )
 
     def _prepare_headings(self, *, inline_text: bool = False) -> StagePromptPlan:
         """Merge finished prose into a draft for the Agent to organize as a whole."""
@@ -763,7 +869,7 @@ class PromptPacketBuilder:
                 user_prompt=(
                     f"材料标题：{meta.title}\n\n"
                     + leaked_block
-                    + (f"语义大纲参考\n{outline}\n\n" if outline else "")
+                    + (f"### 语义大纲参考（复核跨段结论、修正与限定边界）\n{outline}\n\n" if outline else "")
                     + reference
                 ),
                 target_path=work_dir / "headings.json", expected_format="json", inline_text=inline_text,
@@ -845,7 +951,10 @@ class PromptPacketBuilder:
         if self.state.valid(body_path):
             ref_pointers.append(f"`{body_path}`")
         elif self.state.indices and not self.state.progress()["pending"]:
-            ref_pointers.append(f"`{self.state.block(1)}` 至 `polished-{self.state.indices[-1]:02d}.md`")
+            if len(self.state.indices) == 1:
+                ref_pointers.append(f"`{self.state.block(self.state.indices[0])}`")
+            else:
+                ref_pointers.append(f"`{self.state.block(1)}` 至 `polished-{self.state.indices[-1]:02d}.md`")
         ref_pointers.append(f"`{self.workspace.transcript_path}`")
 
         if len(full_text) > TRANSCRIPT_EXCERPT_LIMIT:
@@ -926,7 +1035,7 @@ class PromptPacketBuilder:
         )
         outline_text = self._outline_text()
         outline_block = (
-            f"\n\n### 全局大纲参考（供导读对齐全片主线）\n{outline_text}"
+            f"\n\n### 全局大纲参考（供导读对齐全片主线、最终结论与限定边界）\n{outline_text}"
             if outline_text
             else ""
         )

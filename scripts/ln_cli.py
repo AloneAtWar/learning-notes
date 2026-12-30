@@ -140,9 +140,8 @@ def _resume(ws: Workspace, config: AppConfig, *, assume_ready: set[str] | None =
     progress["slots"] = slots
     doc = ws.load_transcript()
     batch_size = state.options.get("limit") or int(config.get("content", "batch_size", default=3))
-    long = bool(doc and sum(len(s.text.strip()) for s in doc.segments) >
-                int(config.get("content", "chunk_max_chars", default=3200)))
-    multi = progress["total"] > 1 or long or state.options.get("needs_headings")
+    long = bool(doc and sum(len(s.text.strip()) for s in doc.segments) > config.long_form_threshold())
+    multi = progress["total"] > 1 or bool(state.options.get("needs_headings"))
     missing = []
     if "front" not in assumed and slots["front.md"] != "ready":
         missing.append("front")
@@ -159,8 +158,9 @@ def _resume(ws: Workspace, config: AppConfig, *, assume_ready: set[str] | None =
         action = f'chunk "{ws.root}"' + (" --no-outline" if mode == "off" else "")
     elif progress["total"] and (
         details.get("transcript_sha256") != file_hash(ws.transcript_path)
-        or any(k not in details.get("overrides", {}) and details.get(k) != int(config.get("content", key, default=default))
-               for k, key, default in (("max_chars", "chunk_max_chars", 3200), ("min_tail_chars", "min_tail_chars", 200)))
+        or any(k not in details.get("overrides", {}) and details.get(k) != expected
+               for k, expected in (("max_chars", config.chunk_max_chars()),
+                                   ("min_tail_chars", int(config.get("content", "min_tail_chars", default=200)))))
     ):
         progress["rechunk_required"] = True
         action = f'prepare "{ws.root}" --stages polish --pending --limit {batch_size}'
@@ -238,17 +238,17 @@ def _cmd_status(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def _flow_recommendation(text_chars: int, config: AppConfig, ws_root: Path, *, has_comments: bool = False) -> tuple[str, str]:
-    max_chars = int(config.get("content", "chunk_max_chars", default=3200))
-    if text_chars <= max_chars:
+    threshold = config.long_form_threshold()
+    if text_chars <= threshold:
         stages = "polish,comments,front" if has_comments else "polish,front"
         return (
             "short",
-            f'Transcript ready ({text_chars} chars <= {max_chars}, short flow). '
+            f'Transcript ready ({text_chars} chars <= {threshold}, short flow). '
             f'Run `ln_cli.py prepare "{ws_root}" --stages {stages}`.',
         )
     return (
         "long",
-        f'Transcript ready ({text_chars} chars > {max_chars}, long flow). '
+        f'Transcript ready ({text_chars} chars > {threshold}, long flow). '
         f'Run `ln_cli.py prepare "{ws_root}" --stages outline` to plan the argument in your own words.',
     )
 
@@ -595,7 +595,7 @@ def _cmd_chunk(args: argparse.Namespace, config: AppConfig) -> int:
         )
     chunks, details = prepare_chunks(
         ws, doc,
-        max_chars=args.max_chars if args.max_chars is not None else int(config.get("content", "chunk_max_chars", default=3200)),
+        max_chars=args.max_chars if args.max_chars is not None else config.chunk_max_chars(),
         min_tail_chars=(args.min_tail_chars if args.min_tail_chars is not None
                         else int(config.get("content", "min_tail_chars", default=200))),
         outline_path=Path(args.outline_json).expanduser() if args.outline_json else None,
@@ -702,7 +702,14 @@ def _cmd_prepare(args: argparse.Namespace, config: AppConfig) -> int:
         remaining.append("front")
     if "comments" not in stages and ws.load_comments() and not state.valid(work / "selected_comments.json"):
         remaining.append("comments")
-    instruction = "Use only this response's data.stages[].packets[]: read prompt_path and write target_path. "
+    if polish and polish.shared_prompt_path:
+        instruction = (
+            "Use only this response's data.stages[]: read shared_prompt_path once for this round "
+            "(reuse across consecutive blocks unless shared_prompt_rev changes or a new session starts), "
+            "then read each packet's prompt_path and write target_path. "
+        )
+    else:
+        instruction = "Use only this response's data.stages[].packets[]: read prompt_path and write target_path. "
     if "polish" in stages and not any(p.needs_headings for p in plans):
         instruction += "Single-block body: work/polished/polished-01.md. "
     if any(isinstance(w, dict) and w["code"] == "INCOMPLETE_POLISHED_CHUNKS" for w in all_warnings):
@@ -1056,7 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chunk = sub.add_parser("chunk", help="Slice canonical transcript into numbered work chunks")
     p_chunk.add_argument("workspace", help="Workspace path or ID")
-    p_chunk.add_argument("--max-chars", type=int, default=None, help="Spoken-text char budget per chunk (default: 3200)")
+    p_chunk.add_argument("--max-chars", type=int, default=None, help="Spoken-text char budget per chunk (default: 9600)")
     p_chunk.add_argument(
         "--min-tail-chars",
         type=int,

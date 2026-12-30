@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ..config import DEFAULT_CHUNK_MAX_CHARS
 from ..errors import ConfigOrAuthError
 from ..models import TranscriptDoc, TranscriptSegment, format_mmss
 from ..workspace import Workspace, sha256_file
@@ -211,7 +212,7 @@ def chunk_transcript(
     doc: TranscriptDoc,
     out_dir: Path,
     *,
-    max_chars: int = 3200,
+    max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     min_tail_chars: int = 200,
     outline_ranges: list[dict[str, Any]] | None = None,
     dedup_adjacent_identical: bool = True,

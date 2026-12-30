@@ -17,6 +17,8 @@ from .errors import ConfigOrAuthError
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = SKILL_ROOT / "config.default.yaml"
+DEFAULT_LONG_FORM_MIN_CHARS = 3200
+DEFAULT_CHUNK_MAX_CHARS = 9600
 USER_CONFIG_DIR = Path.home() / ".config" / "learning-notes"
 USER_CONFIG_CANDIDATES = (
     USER_CONFIG_DIR / "config.yaml",
@@ -148,6 +150,14 @@ class AppConfig:
                 return default
             cursor = cursor[k]
         return cursor
+
+    def chunk_max_chars(self) -> int:
+        return int(self.get("content", "chunk_max_chars", default=DEFAULT_CHUNK_MAX_CHARS))
+
+    def long_form_threshold(self) -> int:
+        chunk_max = self.chunk_max_chars()
+        long_min = int(self.get("content", "long_form_min_chars", default=DEFAULT_LONG_FORM_MIN_CHARS))
+        return min(chunk_max, long_min)
 
     def workspace_root(self) -> Path:
         raw = self.get("workspace", "root")

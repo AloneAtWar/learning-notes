@@ -250,6 +250,22 @@ class PromptComposer:
                                                         heading_plan=heading_plan and schema_stage == "headings"))
         return "\n\n---\n\n".join(p for p in parts if p)
 
+    def build_polish_shared_context(
+        self,
+        *,
+        meta: MediaMeta,
+        chunk_total: int,
+        system_prompt: str,
+        outline_text: str = "",
+    ) -> str:
+        blocks = [
+            f"材料标题：{meta.title}（作者：{meta.author or '未知'}，平台：{meta.platform}）\n正文分块总数：{chunk_total}",
+            f"## Rules & Style Instructions\n\n{system_prompt.strip()}",
+        ]
+        if outline_text.strip():
+            blocks.append(f"## 语义大纲参考（全片通用，可按上下文调整归属）\n\n{outline_text.strip()}")
+        return "\n\n---\n\n".join(blocks)
+
     def build_chunk_polish_prompt(
         self,
         *,
@@ -298,7 +314,7 @@ class PromptComposer:
                 + "\n- ".join(leaked_heading_files)
             )
         if outline_text:
-            blocks.append(f"### 语义大纲参考\n{outline_text.strip()}")
+            blocks.append(f"### 语义大纲参考（复核跨段结论、修正与限定边界）\n{outline_text.strip()}")
         if len(merged_body_text) <= BODY_RAW_INLINE_LIMIT:
             blocks.append(
                 f"### 待落位标题的预合并正文（`body.raw.md` 全文）\n```markdown\n{merged_body_text.strip()}\n```"

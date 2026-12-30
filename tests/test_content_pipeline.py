@@ -285,12 +285,18 @@ class ContentPipelineTests(unittest.TestCase):
             self.assertEqual(metas[0].end_seg_id, 6)
             self.assertEqual(metas[1].start_seg_id, 7)
 
-            # Breakpoint B part 1: multi-chunk polish MUST forbid Markdown headings and avoid conflicting H2->H3 instruction
+            # Breakpoint B part 1: multi-chunk polish MUST extract shared rules+outline into polish.shared.md,
+            # forbid Markdown headings there, and avoid duplicating rules or outline inside each chunk packet
             pol_plans = builder.prepare_stages(["polish"], inline_text=True)
             self.assertEqual(len(pol_plans[0].packets), 2)
+            self.assertTrue(pol_plans[0].shared_prompt_path)
+            self.assertTrue(pol_plans[0].shared_prompt_rev)
+            shared_txt = pol_plans[0].shared_prompt_text or ""
+            self.assertIn("严禁输出任何 Markdown 标题行", shared_txt)
+            self.assertNotIn("直接以清晰的语义 **H2 大章 → 递进 H3**", shared_txt)
             pol_txt = pol_plans[0].packets[0].prompt_text or ""
-            self.assertIn("严禁输出任何 Markdown 标题行", pol_txt)
-            self.assertNotIn("直接以清晰的语义 **H2 大章 → 递进 H3**", pol_txt)
+            self.assertIn(pol_plans[0].shared_prompt_path or "", pol_txt)
+            self.assertNotIn("严禁输出任何 Markdown 标题行", pol_txt)
 
             # Simulate Phase 1 outputs (polished-02 leaks a heading to verify Phase 2 warning)
             (ws.root / "work" / "polished" / "polished-01.md").write_text(
@@ -438,7 +444,10 @@ class ContentPipelineTests(unittest.TestCase):
             self.assertTrue(plan.needs_headings)
             self.assertFalse(plan.warnings)
             self.assertEqual(len(plan.packets), 3)
-            self.assertIn(outline, plan.packets[0].prompt_text)
+            self.assertTrue(plan.shared_prompt_path)
+            self.assertIn(outline, plan.shared_prompt_text or "")
+            self.assertIn(plan.shared_prompt_path or "", plan.packets[0].prompt_text or "")
+            self.assertNotIn(outline, plan.packets[0].prompt_text or "")
             Path(plan.packets[0].target_path).write_text("已完成的正文", encoding="utf-8")
             (work / "polished/polished-04.md").write_text("上轮分片", encoding="utf-8")
             partial = builder.prepare_stages(["headings"], inline_text=True)[0]
@@ -894,13 +903,17 @@ class ContentPipelineTests(unittest.TestCase):
             small_cfg = load_config(cli_overrides={"content": {"chunk_max_chars": 300}})
             for prof in ("full-polish", "concise", "inline-raw", "interview"):
                 pb = PromptPacketBuilder(small_cfg, long_ws, profile_name=prof, focus=["用户焦点A"])
-                pol_txt = pb.prepare_stages(["polish"], inline_text=True)[0].packets[0].prompt_text or ""
-                self.assertIn("严禁输出任何 Markdown 标题行", pol_txt, prof)
-                self.assertNotIn("直接以语义 **H2** 组织主干阶段", pol_txt, prof)
+                pol_plan = pb.prepare_stages(["polish"], inline_text=True)[0]
+                shared_txt = pol_plan.shared_prompt_text or ""
+                pol_txt = pol_plan.packets[0].prompt_text or ""
+                self.assertIn("严禁输出任何 Markdown 标题行", shared_txt, prof)
+                self.assertNotIn("直接以语义 **H2** 组织主干阶段", shared_txt, prof)
+                self.assertIn(pol_plan.shared_prompt_path or "", pol_txt, prof)
+                self.assertNotIn("严禁输出任何 Markdown 标题行", pol_txt, prof)
                 if prof == "full-polish":
-                    self.assertIn("商务广告", pol_txt)
+                    self.assertIn("商务广告", shared_txt)
                 if prof == "concise":
-                    self.assertNotIn("不删减作者论述", pol_txt)
+                    self.assertNotIn("不删减作者论述", shared_txt)
                 front_txt = pb.prepare_stages(["front"], inline_text=True)[0].packets[0].prompt_text or ""
                 self.assertNotIn("必备入口章节：`## 深度分析`", front_txt, prof)
                 self.assertIn("用户焦点A", front_txt, prof)
@@ -1163,7 +1176,55 @@ class ContentPipelineTests(unittest.TestCase):
             self.assertTrue(huge_plan.warnings)
             huge_prompt = huge_plan.packets[0].prompt_text or ""
             self.assertIn(str(indexed_file), huge_prompt)
+            self.assertIn("一次读完或分次读取", huge_prompt)
+            self.assertIn("仅用于定位", huge_prompt)
+            self.assertNotIn("请分段通读", huge_prompt)
             self.assertLess(len(huge_prompt), 6000)
+
+    def test_outline_36k_exact_boundary_both_sides_and_cross_segment_prompts(self) -> None:
+        from ln_core.content.prompt_packets import OUTLINE_INLINE_LIMIT
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Construct exact 36,000-char indexed transcript (`[1] ` + body)
+            prefix = "[1] "
+            exact_body = "甲" * (OUTLINE_INLINE_LIMIT - len(prefix))
+            ws_le = Workspace.for_source(root / "ws_le", "local", "exact_36k")
+            ws_le.save_meta(MediaMeta("exact_36k", "local", "边界内测试", "讲师"))
+            ws_le.save_transcript(TranscriptDoc("zh", "asr", "mock", [TranscriptSegment(1, 0.0, 60.0, exact_body)]))
+            plan_le = PromptPacketBuilder(self.config, ws_le).prepare_stages(["outline"], inline_text=True)[0]
+            self.assertIsNone(plan_le.indexed_transcript_path)
+            self.assertFalse(plan_le.warnings)
+            prompt_le = plan_le.packets[0].prompt_text or ""
+            self.assertIn(exact_body[-50:], prompt_le)
+            self.assertIn("后文对前文的修正", prompt_le)
+            self.assertIn("原文片段编号", prompt_le)
+
+            # Construct exact 36,001-char indexed transcript across two segments (first + final correction)
+            seg1_head = "前段汇报称增长 30%。"
+            seg2 = "末段更正：仅样本组增长 30%。"
+            pad_len = (OUTLINE_INLINE_LIMIT + 1) - len(f"[1] {seg1_head}\n[2] {seg2}")
+            seg1 = seg1_head + ("乙" * pad_len)
+            ws_gt = Workspace.for_source(root / "ws_gt", "local", "over_36k")
+            ws_gt.save_meta(MediaMeta("over_36k", "local", "边界外测试", "讲师"))
+            ws_gt.save_transcript(
+                TranscriptDoc(
+                    "zh",
+                    "asr",
+                    "mock",
+                    [TranscriptSegment(1, 0.0, 30.0, seg1), TranscriptSegment(2, 30.0, 60.0, seg2)],
+                )
+            )
+            plan_gt = PromptPacketBuilder(self.config, ws_gt).prepare_stages(["outline"], inline_text=True)[0]
+            self.assertTrue(plan_gt.indexed_transcript_path)
+            indexed_text = Path(plan_gt.indexed_transcript_path or "").read_text(encoding="utf-8")
+            self.assertIn("[1] 前段汇报称增长 30%。", indexed_text)
+            self.assertIn("[2] 末段更正：仅样本组增长 30%。", indexed_text)
+            prompt_gt = plan_gt.packets[0].prompt_text or ""
+            self.assertIn("一次读完或分次读取", prompt_gt)
+            self.assertIn("仅用于定位", prompt_gt)
+            self.assertIn("片段总数：2", prompt_gt)
+            self.assertNotIn("请分段通读", prompt_gt)
 
 
 if __name__ == "__main__":

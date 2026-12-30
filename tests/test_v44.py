@@ -215,12 +215,20 @@ class WorkflowTests(unittest.TestCase):
         glossary = self.root / "terms.json"
         write(glossary, '{"aliases":{"A":"B"}}')
         batch = self.prep("polish", "--glossary", glossary, "--pending")
+        self.assertNotIn("EXPIRED", read(batch["data"]["stages"][0]["shared_prompt_path"]))
+        self.assertIn("B", read(batch["data"]["stages"][0]["shared_prompt_path"]))
+        rev_b = batch["data"]["stages"][0]["shared_prompt_rev"]
         self.fill(batch)
         for result in (batch, self.prep("headings"), self.prep("front"), self.prep("back")):
             self.assertNotIn("EXPIRED", read(packets(result)[0]["prompt_path"]))
         write(glossary, '{"aliases":{"A":"C"}}')
         self.assertEqual([1, 2, 3], self.cli("status", self.w)["data"]["progress"]["stale"])
-        self.fill(self.prep("polish", "--pending"))
+        updated_batch = self.prep("polish", "--pending")
+        self.assertNotEqual(rev_b, updated_batch["data"]["stages"][0]["shared_prompt_rev"])
+        shared_c = read(updated_batch["data"]["stages"][0]["shared_prompt_path"])
+        self.assertIn("C", shared_c)
+        self.assertNotIn("EXPIRED", shared_c)
+        self.fill(updated_batch)
         write(self.config, '{"content":{"chunk_max_chars":1600, "min_tail_chars":0}}')
         self.assertTrue(self.cli("status", self.w)["data"]["progress"]["rechunk_required"])
         new = self.prep("polish", "--pending", "--limit", 2)
@@ -231,7 +239,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.cli("chunk", self.w, "--max-chars", 2400).get("warnings"))
         final = self.prep("polish", "--pending")
         self.assertEqual(4, final["data"]["progress"]["total"])
-        self.assertIn("新大纲", read(packets(final)[0]["prompt_path"]))
+        self.assertIn("新大纲", read(final["data"]["stages"][0]["shared_prompt_path"]))
+        self.assertIn(final["data"]["stages"][0]["shared_prompt_path"], read(packets(final)[0]["prompt_path"]))
+        self.assertNotIn("新大纲", read(packets(final)[0]["prompt_path"]))
 
     def test_merge_schema_backup_and_plan_edits(self):
         self.fetch(rows(65))
@@ -472,17 +482,174 @@ class WorkflowTests(unittest.TestCase):
         self.cli("assemble", legacy)
         self.assertNotIn("legacy_review", self.cli("status", legacy)["data"]["progress"])
 
+    def test_shared_polish_context_dedup_resume_and_semantic_consistency_guidance(self):
+        # 48,000-char transcript (rows(480)) with full-polish + fact-checking + glossary
+        self.fetch(rows(480))
+        outline = (
+            "# 语义大纲\n\n"
+            "- 前段 [1]–[20] 提出“增长 30%”的说法。\n"
+            "- 末段 [460]–[480] 更正为“仅样本组增长 30%”。\n"
+        )
+        write(self.work / "outline.md", outline)
+        glossary = self.root / "terms_issue1.json"
+        write(glossary, json.dumps({"aliases": {"借越率": "借阅率"}}, ensure_ascii=False))
+        self.cli("chunk", self.w)
+
+        batch1 = self.prep("polish", "--profile", "full-polish", "--mixins", "fact-checking",
+                           "--glossary", glossary, "--pending")
+        stage1 = batch1["data"]["stages"][0]
+        shared_path = Path(stage1["shared_prompt_path"])
+        rev1 = stage1["shared_prompt_rev"]
+        self.assertTrue(shared_path.is_file())
+        self.assertIn("shared_prompt_path", batch1["next_action"])
+        shared_text = read(shared_path)
+        self.assertIn("借越率", shared_text)
+        self.assertIn("仅样本组增长 30%", shared_text)
+        self.assertIn("六级证据标签", shared_text)
+        self.assertIn("如实保留原文推进与更正过程", shared_text)
+
+        # Consecutive 3 blocks share one file without duplicating rules or outline
+        self.assertEqual(3, len(packets(batch1)))
+        for pkt in packets(batch1):
+            self.assertEqual(str(shared_path), pkt["shared_prompt_path"])
+            txt = read(pkt["prompt_path"])
+            self.assertIn(str(shared_path), txt)
+            self.assertIn(f"rev: {rev1}", txt)
+            self.assertNotIn("六级证据标签", txt)
+            self.assertNotIn("仅样本组增长 30%", txt)
+            self.assertNotIn("严禁输出任何 Markdown 标题行", txt)
+
+        # Complete batch 1, simulate session resume with --pending: rev stays identical and packet 4 recovers shared context
+        self.fill(batch1)
+        batch2 = self.prep("polish", "--pending")
+        stage2 = batch2["data"]["stages"][0]
+        self.assertEqual(rev1, stage2["shared_prompt_rev"])
+        pkt4_txt = read(packets(batch2)[0]["prompt_path"])
+        self.assertIn(str(shared_path), pkt4_txt)
+        self.assertIn(f"rev: {rev1}", pkt4_txt)
+
+        # Missing blocks still block headings --heading-plan
+        self.assertEqual("INCOMPLETE_POLISHED_CHUNKS",
+                         self.prep("headings", "--heading-plan", code=2)["error"]["code"])
+
+        # Complete remaining batches and verify headings/front cross-segment guidance + merge + coverage pass
+        self.fill(batch2)
+        for _ in range(3):
+            b = self.prep("polish", "--pending")
+            self.assertEqual(rev1, b["data"]["stages"][0]["shared_prompt_rev"])
+            self.fill(b)
+        self.assertEqual([], packets(self.prep("polish", "--pending")))
+        p1 = self.work / "polished/polished-01.md"
+        write(p1, read(p1).replace("借阅率", "**借阅率**", 8))
+
+        head_front = self.prep("headings,front", "--heading-plan")
+        head_prompt = read(head_front["data"]["stages"][0]["packets"][0]["prompt_path"])
+        front_prompt = read(head_front["data"]["stages"][1]["packets"][0]["prompt_path"])
+        self.assertIn("仅样本组增长 30%", head_prompt)
+        self.assertIn("对照大纲复核跨段语义一致性", head_prompt)
+        self.assertIn("回改对应", head_prompt)
+        self.assertIn("仅样本组增长 30%", front_prompt)
+        self.assertIn("不把前段未修正说法或局部结论推广到全部对象", front_prompt)
+
+        write(self.work / "headings.json", json.dumps(PLAN))
+        write(self.work / "front.md", FRONT)
+        self.cli("merge", self.w)
+        self.prep("back")
+        write(self.work / "back.md", BACK)
+        self.cli("assemble", self.w)
+        cov = self.cli("audit", self.w, "--coverage")["data"]["coverage_audit"]
+        self.assertTrue(cov["passed"])
+        self.assertEqual(480, cov["covered_segments"])
+
+        # Switching to --no-outline removes old outline from polish.shared.md and changes rev
+        self.cli("chunk", self.w, "--no-outline")
+        no_out = self.prep("polish")
+        stage_no_out = no_out["data"]["stages"][0]
+        self.assertNotEqual(rev1, stage_no_out["shared_prompt_rev"])
+        shared_no_out = read(stage_no_out["shared_prompt_path"])
+        self.assertNotIn("仅样本组增长 30%", shared_no_out)
+        self.assertIn("Outline**: `none`", shared_no_out)
+        self.assertIn("当前未启用大纲", read(packets(no_out)[0]["prompt_path"]))
+
+        # Switching workspace to short single-chunk source cleans up polish.shared.md
+        self.fetch("短文单块测试内容。" * 5)
+        short_pol = self.prep("polish")
+        self.assertNotIn("shared_prompt_path", short_pol["data"]["stages"][0])
+        self.assertFalse(shared_path.exists())
+
+    def test_default_9600_chunk_budget_preserves_3200_long_flow_threshold(self):
+        # Use repo default config (long_form_min_chars=3200, chunk_max_chars=9600)
+        write(self.config, "{}")
+
+        # 1. Medium-long source (3,200 < chars <= 9,600): enters long flow (outline required),
+        # chunks into 1 block, polishes directly with outline & headings, and skips headings/merge.
+        fetched_mid = self.fetch(rows(50))  # 5,000 spoken chars
+        self.assertEqual("long", fetched_mid["data"]["recommended_flow"])
+        self.assertIn("--stages outline", fetched_mid["next_action"])
+        self.assertEqual("OUTLINE_BEFORE_POLISH_REQUIRED", self.prep("polish", code=2)["error"]["code"])
+        self.assertIn("--stages outline", self.cli("status", self.w)["next_action"])
+
+        write(self.work / "outline.md", "# 语义大纲\n\n最终结论限定在试点样本组。")
+        chunk_mid = self.cli("chunk", self.w)
+        self.assertEqual(1, chunk_mid["data"]["chunk_count"])
+
+        pol_mid = self.prep("polish", "--pending")
+        stage_mid = pol_mid["data"]["stages"][0]
+        self.assertFalse(stage_mid["needs_headings"])
+        self.assertNotIn("shared_prompt_path", stage_mid)
+        self.assertIn("Single-block body", pol_mid["next_action"])
+        self.assertIn("--stages front", pol_mid["next_action"])
+        self.assertNotIn("headings", pol_mid["next_action"])
+        mid_prompt = read(packets(pol_mid)[0]["prompt_path"])
+        self.assertIn("最终结论限定在试点样本组", mid_prompt)
+        self.assertIn("标题须反映限定条件", mid_prompt)
+
+        src_segs = parse_chunk_source_lines(read(self.work / "chunks/source-01.txt"))
+        prose = "\n\n".join(s.text for s in src_segs).replace("借阅率", "**借阅率**", 8)
+        mid_body = "## 借阅率口径复核\n\n### 试点样本组边界\n\n" + prose
+        write(packets(pol_mid)[0]["target_path"], mid_body)
+        self.assertIn("--stages front", self.cli("status", self.w)["next_action"])
+        self.prep("front")
+        write(self.work / "front.md", FRONT)
+        self.assertIn("--stages back", self.cli("status", self.w)["next_action"])
+        self.prep("back")
+        write(self.work / "back.md", BACK)
+        self.cli("assemble", self.w)
+        mid_audit = self.cli("audit", self.w, "--coverage")
+        self.assertTrue(mid_audit["data"]["coverage_audit"]["passed"])
+        self.assertEqual(50, mid_audit["data"]["coverage_audit"]["covered_segments"])
+
+        # 2. Multi-chunk long source (> 9,600 chars): chunks at 9,600 budget, emits polish.shared.md,
+        # and routes to headings --heading-plan + merge.
+        fetched_long = self.fetch(rows(120))  # 12,000 spoken chars
+        self.assertEqual("long", fetched_long["data"]["recommended_flow"])
+        write(self.work / "outline.md", "# 长文大纲\n\n跨块核对口径。")
+        chunk_long = self.cli("chunk", self.w)
+        self.assertEqual(2, chunk_long["data"]["chunk_count"])
+        pol_long = self.prep("polish", "--pending")
+        stage_long = pol_long["data"]["stages"][0]
+        self.assertTrue(stage_long["needs_headings"])
+        self.assertTrue(stage_long.get("shared_prompt_path"))
+        self.assertIn("headings,front --heading-plan", pol_long["next_action"])
+
+        # 3. Legacy/custom config lowering chunk_max_chars below 3,200 keeps long_form_threshold <= chunk_max_chars
+        write(self.config, '{"content": {"chunk_max_chars": 1600, "min_tail_chars": 0}}')
+        fetched_custom = self.fetch(rows(20))  # 2,000 spoken chars > 1,600
+        self.assertEqual("long", fetched_custom["data"]["recommended_flow"])
+        self.assertEqual("OUTLINE_BEFORE_POLISH_REQUIRED", self.prep("polish", code=2)["error"]["code"])
+
 
 class SegmentTests(unittest.TestCase):
     def test_single_parent_offsets_are_lossless_and_checked(self):
-        for text in ("水" * 48000, "试验一。\n试验二。" * 680 + " " * 3400 + "结论。"):
+        for text in ("水" * 48000, "试验一。\n试验二。" * 1200 + " " * 3400 + "结论。"):
             with self.subTest(size=len(text)), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 doc = TranscriptDoc("zh", "asr", "test", [TranscriptSegment(7, 1, 9, text, speaker="嘉宾")])
                 chunks = chunk_transcript(doc, root)
-                self.assertTrue(all(c.text_char_count <= 3200 for c in chunks))
+                self.assertTrue(all(c.text_char_count <= 9600 for c in chunks))
                 if len(text) == 48000:
-                    self.assertEqual(15, len(chunks))
+                    self.assertEqual(5, len(chunks))
+                self.assertGreaterEqual(len(chunks), 2)
                 self.assertEqual(text, "".join(text[p["start"]:p["end"]] for c in chunks for p in c.parts))
                 for c in chunks:
                     write(root / f"polished-{c.index:02d}.md", read(root / c.filename))
