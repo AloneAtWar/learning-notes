@@ -800,8 +800,20 @@ class SourcesSubtitlesASRTests(unittest.TestCase):
             with mock.patch.object(
                 YouTubeAdapter,
                 "_run_opencli",
-                side_effect=TransientError("HTTP 429", code="OPENCLI_FAILED"),
+                side_effect=TransientError(
+                    "HTTP 429",
+                    code="OPENCLI_FAILED",
+                    suggested_action="Run `ln_cli.py doctor` to inspect opencli and browser connection, then retry.",
+                ),
             ):
+                with self.assertRaises(FallbackError) as fallback_ctx:
+                    yt.fetch_subtitle(url, lang="zh", out_dir=sub_dir)
+                self.assertIn(
+                    "opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel",
+                    fallback_ctx.exception.suggested_action,
+                )
+                self.assertIn("--download-on-miss", fallback_ctx.exception.suggested_action)
+
                 miss_outcome = chain.acquire(
                     SubtitleContext(
                         ref=url,
@@ -813,6 +825,23 @@ class SourcesSubtitlesASRTests(unittest.TestCase):
                 )
             self.assertTrue(miss_outcome.needs_asr)
             self.assertEqual(miss_outcome.attempts[0]["status"], "miss")
+
+            # 3b. Browser bridge disconnected suggests installing browserless youtube-panel plugin
+            with mock.patch.object(
+                YouTubeAdapter,
+                "_run_opencli",
+                side_effect=ConfigOrAuthError(
+                    "opencli browser bridge is not connected.",
+                    code="OPENCLI_BRIDGE_DISCONNECTED",
+                ),
+            ):
+                with self.assertRaises(ConfigOrAuthError) as bridge_ctx:
+                    yt.fetch_subtitle(url, lang="zh", out_dir=sub_dir)
+                self.assertEqual(bridge_ctx.exception.code, "OPENCLI_BRIDGE_DISCONNECTED")
+                self.assertIn(
+                    "opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel",
+                    bridge_ctx.exception.suggested_action,
+                )
 
         # 4. fetch_comments parses YouTube human counts (e.g. 1.2K, 1.5万)
         comments_json = json.dumps(

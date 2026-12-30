@@ -25,6 +25,9 @@ from .bilibili import (
 YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T")
 COUNT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([KkMmBb万亿])?$")
+OPENCLI_INSTALL_CMD = "npm i -g @jackwener/opencli"
+YOUTUBE_PANEL_PLUGIN_NAME = "youtube-panel"
+YOUTUBE_PANEL_INSTALL_CMD = "opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel"
 
 
 def _parse_human_count(val: Any) -> int:
@@ -161,11 +164,26 @@ class YouTubeAdapter(SourceAdapter):
             out = self._run_opencli(
                 ["youtube", "transcript", url, "--lang", lang, "--mode", "raw", "-f", "json"]
             )
+        except ConfigOrAuthError as exc:
+            if exc.code == "OPENCLI_BRIDGE_DISCONNECTED":
+                raise ConfigOrAuthError(
+                    str(exc),
+                    code=exc.code,
+                    suggested_action=(
+                        f"Install `{YOUTUBE_PANEL_PLUGIN_NAME}` (`{YOUTUBE_PANEL_INSTALL_CMD}`) for browserless "
+                        "YouTube transcript extraction, or open your browser with the opencli extension active and retry."
+                    ),
+                ) from exc
+            raise
         except TransientError as exc:
             raise FallbackError(
                 f"YouTube transcript fetch failed via opencli: {exc}",
                 code=exc.code or "YOUTUBE_SUBTITLE_FAILED",
-                suggested_action=exc.suggested_action or "Retry with `--download-on-miss` so yt-dlp + ASR can handle transcription.",
+                suggested_action=(
+                    f"Install the `{YOUTUBE_PANEL_PLUGIN_NAME}` plugin (`{YOUTUBE_PANEL_INSTALL_CMD}`) to bypass "
+                    "official `/api/timedtext` HTTP 429 & browser requirements, or retry with `--download-on-miss` "
+                    "so yt-dlp + ASR can handle transcription."
+                ),
             ) from exc
 
         raw_path: Path | None = None

@@ -235,6 +235,38 @@ class CoreInfraTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertIn("Timeout", result["issues"][0])
 
+    def test_doctor_probes_youtube_panel_plugin(self) -> None:
+        gpu = {"available": False, "devices": []}
+        opencli_ok = {"available": True, "resolved_path": "opencli", "mode": "native"}
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "USERPROFILE": td}
+            with mock.patch.dict(os.environ, env), mock.patch(
+                "ln_core.doctor._probe_opencli", return_value=opencli_ok
+            ), mock.patch("ln_core.asr.engines.find_asr_kit", return_value=None), mock.patch(
+                "ln_core.doctor.probe_gpu", return_value=gpu
+            ):
+                # 1. Plugin missing -> reported in details & actionable issue
+                payload_missing = self._diagnostics("doctor")
+                yt_missing = next(s for s in payload_missing["data"]["sources"] if s["name"] == "youtube")
+                self.assertTrue(yt_missing["available"])
+                self.assertFalse(yt_missing["details"]["youtube_panel_installed"])
+                self.assertTrue(
+                    any(
+                        "opencli plugin install github:AloneAtWar/opencli-plugins/youtube-panel" in msg
+                        for msg in yt_missing.get("issues", [])
+                    )
+                )
+
+                # 2. Plugin directory installed -> detected cleanly without plugin warning
+                (Path(td) / ".opencli" / "plugins" / "youtube-panel").mkdir(parents=True)
+                payload_present = self._diagnostics("doctor")
+                yt_present = next(s for s in payload_present["data"]["sources"] if s["name"] == "youtube")
+                self.assertTrue(yt_present["available"])
+                self.assertTrue(yt_present["details"]["youtube_panel_installed"])
+                self.assertFalse(
+                    any("youtube-panel" in msg for msg in yt_present.get("issues", []))
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
